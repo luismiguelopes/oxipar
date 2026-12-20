@@ -1,0 +1,14 @@
+[package]
+name = "oxipar-core"
+description = "PAR2 (Parity Volume Set 2.0) format library: parsing, and later creation, verification and repair"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+md-5.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

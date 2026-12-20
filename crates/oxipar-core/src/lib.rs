@@ -1,0 +1,52 @@
+//! # oxipar-core
+//!
+//! A pure-Rust implementation of the PAR2 (Parity Volume Set 2.0) format.
+//!
+//! This version parses packets and aggregates them into recovery sets. Creation,
+//! verification and repair will follow.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), oxipar_core::Error> {
+//! let result = oxipar_core::load_with_volumes("archive.par2")?;
+//! if let Some(set) = result.primary_set() {
+//!     println!("set {} has {} recovery slices", set.id, set.recovery_slices.len());
+//! }
+//! for issue in &result.issues {
+//!     eprintln!("{} @ {}: {}", result.source_name(issue.source), issue.offset, issue.kind);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The parser is designed for damaged input. Packets are located by their magic
+//! wherever they are, every packet's MD5 is checked, and damaged packets are
+//! reported and skipped without stopping the scan. Recovery slice data is never
+//! loaded into memory: only its location is recorded.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+#![warn(missing_docs)]
+
+pub mod body;
+mod error;
+pub mod hash;
+pub mod packet;
+pub mod scanner;
+mod set;
+mod volume;
+
+pub use body::{
+    CreatorPacket, FileDescPacket, IfscPacket, MainPacket, MalformedPacket, SliceChecksum,
+};
+pub use error::Error;
+pub use hash::{FileId, Md5Hash, RecoverySetId};
+pub use packet::{PacketHeader, PacketType};
+pub use scanner::{PacketDefect, PacketScanner, RecoverySliceRef, ScanEvent};
+pub use set::{
+    FileEntry, IssueKind, LoadResult, PacketIssue, RecoverySet, RecoverySliceLocation, SetLoader,
+    SourceId, SourceInfo, UnknownPacket, load_files, load_with_volumes,
+};
+pub use volume::{discover_volumes, split_par2_name};

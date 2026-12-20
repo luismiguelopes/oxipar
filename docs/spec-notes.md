@@ -1,0 +1,174 @@
+# PAR 2.0 specification notes
+
+Source: *Parity Volume Set Specification 2.0* (Nahas, Clements, Nettle, Gallagher,
+2003-05-11), read from
+<https://parchive.github.io/doc/Parity%20Volume%20Set%20Specification%20v2.0.html>.
+
+This is a working summary for implementers. The spec is the normative text. Where these
+notes rely on observed `par2cmdline` behaviour instead of the spec, they say so explicitly
+("**observed**", par2cmdline 2.0.0, fixtures in `tests/fixtures/`).
+
+## Conventions
+
+- All integers are unsigned and little-endian: `u32` (4 bytes) or `u64` (8 bytes).
+- Every field starts on a 4-byte boundary, and every packet length is a multiple of 4.
+  Corruption can break alignment, so a reader must not rely on it when re-synchronising.
+- Strings are **not** null-terminated. Their length is implied by the packet length.
+  To reach 4-byte alignment, 1–3 zero bytes may be appended (the spec says "2 bytes"
+  for Unicode strings). A reader strips trailing NUL bytes.
+- "MD5" is the 16-byte MD5 digest. The spec does not say how `MD5-16k` treats files
+  shorter than 16 KiB. The practical reading, used by par2cmdline, is the MD5 of the
+  whole (short) file.
+
+## Packet header (64 bytes)
+
+| Offset | Size | Type      | Field |
+|-------:|-----:|-----------|-------|
+| 0      | 8    | bytes     | Magic: `P A R 2 \0 P K T` |
+| 8      | 8    | u64       | Length of the **whole** packet, header included. Multiple of 4, minimum 64. |
+| 16     | 16   | MD5       | Packet hash: MD5 of bytes `[32, length)`, i.e. Recovery Set ID + type + body |
+| 32     | 16   | MD5       | Recovery Set ID |
+| 48     | 16   | bytes     | Packet type |
+| 64     | len−64 | bytes   | Body (multiple of 4) |
+
+The spec ignores packets that fail the MD5 check. It also ignores packets whose type the
+client does not understand.
+
+## Core packet types (every client must understand these)
+
+Type strings are exactly 16 bytes and NUL-padded:
+
+| Packet   | Type bytes |
+|----------|------------|
+| Main     | `PAR 2.0\0Main\0\0\0\0` |
+| FileDesc | `PAR 2.0\0FileDesc` |
+| IFSC     | `PAR 2.0\0IFSC\0\0\0\0` |
+| RecvSlic | `PAR 2.0\0RecvSlic` |
+| Creator  | `PAR 2.0\0Creator\0` |
+
+### Main
+
+| Offset | Size | Type | Field |
+|-------:|-----:|------|-------|
+| 0  | 8    | u64      | Slice size (multiple of 4) |
+| 8  | 4    | u32      | Number of files in the recovery set (N) |
+| 12 | 16·N | MD5[N]   | File IDs of the recovery set, sorted |
+| 12+16·N | 16·M | MD5[M] | File IDs of the non-recovery set, sorted |
+
+- No count field exists for M. It is `(body_len − 12 − 16·N) / 16`.
+- The order of file IDs fixes the order of input slices for the Reed-Solomon constants.
+- **Recovery Set ID = MD5(Main packet body)** (observed and spec-consistent).
+
+### File Description (FileDesc)
+
+| Offset | Size | Type | Field |
+|-------:|-----:|------|-------|
+| 0  | 16 | MD5  | File ID |
+| 16 | 16 | MD5  | MD5 of the entire file |
+| 32 | 16 | MD5  | MD5 of the first 16 KiB of the file |
+| 48 | 8  | u64  | File length in bytes |
+| 56 | ?  | ASCII| File name, `/` as directory separator, NUL-padded to a multiple of 4 |
+
+- **File ID = MD5(MD5-16k ‖ length(u64 LE) ‖ name)**, i.e. body bytes `[32, 56)` followed
+  by the name **without** its NUL padding (observed: the padded variant does not match).
+- Observed: par2cmdline pads `small.txt` (9 bytes) to 12 and leaves `part.bin`
+  (8 bytes) unpadded, so the padding is 0–3 bytes.
+
+### Input File Slice Checksum (IFSC)
+
+| Offset | Size | Type | Field |
+|-------:|-----:|------|-------|
+| 0  | 16   | MD5 | File ID |
+| 16 | 20·K | records | `{ MD5 (16), CRC32 (4, u32) }` per slice, in slice order |
+
+- K = `(body_len − 16) / 20` = `ceil(file_length / slice_size)`.
+- The last slice is zero-padded to the full slice size before hashing (observed: both
+  the MD5 and the CRC32 of the last slice of `random.bin` match only with padding).
+- CRC32 is the Ethernet/PKZIP CRC (reflected polynomial `0xEDB88320`, init and final
+  XOR `0xFFFFFFFF`). Observed: matches Python's `zlib.crc32`.
+
+### Recovery Slice (RecvSlic)
+
+| Offset | Size | Type | Field |
+|-------:|-----:|------|-------|
+| 0 | 4 | u32 | Exponent |
+| 4 | slice size | bytes | Recovery data |
+
+### Creator
+
+| Offset | Size | Type | Field |
+|-------:|-----:|------|-------|
+| 0 | ? | ASCII | Client identification, not NUL-terminated (but NUL-padded) |
+
+- Every PAR2 file must contain a Creator packet. A client that cannot process a set
+  must show this text to the user.
+- Observed: `Created by par2cmdline version 2.0.0.` followed by 3 NUL bytes.
+
+## Optional packets (Appendix A, not parsed in Phase 1)
+
+| Packet | Type bytes | Body |
+|--------|------------|------|
+| Unicode filename | `PAR 2.0\0UniFileN` | File ID (16) + Unicode name |
+| ASCII comment    | `PAR 2.0\0CommASCI` | ASCII text |
+| Unicode comment  | `PAR 2.0\0CommUni\0` | MD5 of the ASCII comment packet (16) + Unicode text |
+| Input file slice | `PAR 2.0\0FileSlic` | File ID (16) + slice index (u64) + data |
+| Recovery file slice checksum | `PAR 2.0\0RFSC\0\0\0\0` | File ID (16) + `{MD5, CRC32, exponent u32}`[K] |
+| Packed main      | `PAR 2.0\0PkdMain\0` | subslice size (u64) + slice size (u64) + N (u32) + IDs |
+| Packed recovery slice | `PAR 2.0\0PkdRecvS` | exponent (u32) + data |
+
+Type strings that do not begin with `PAR ` belong to applications.
+
+## Galois field and recovery (needed in Phase 3)
+
+- GF(2^16) with generator polynomial `0x1100B` (x^16 + x^12 + x^3 + x + 1).
+- Slice data is processed as 16-bit little-endian words (inferred, not stated).
+- Input slices are numbered across files in Main file-ID order, then slice order within
+  each file. Input slice *i* gets constant `c_i = 2^n_i`, where `n_i` is the *i*-th
+  integer `n ≥ 1` such that `n % 3 != 0 && n % 5 != 0 && n % 17 != 0 && n % 257 != 0`.
+  The first constants are 2, 4, 16, 128, 256, 2048, 8192, 16384, 4107, 32856, 17132.
+- Recovery word for exponent `e`: `R_e = Σ_i c_i^e · D_i` (sum = XOR).
+- A partial last slice is treated as zero-padded.
+- There are at most 32768 input slices.
+
+## Placement, duplicates and file naming
+
+- Packets may appear in any order, in any file, and may be repeated. Repeating the
+  critical packets (Main, FileDesc, IFSC, Creator) in every volume is recommended.
+- Packets from a different Recovery Set ID belong to a different set.
+- The spec names recovery volumes `name.volXX-YY.par2`. par2cmdline (observed) uses
+  `name.volXX+YY.par2`, where `XX` is the first exponent and `YY` is the **count** of
+  recovery slices. Exponents are zero-padded to the same width only when needed
+  (`basic.vol0+1.par2`).
+- The index file is `name.par2` and holds no recovery slices.
+
+## Observed par2cmdline 2.0.0 behaviour
+
+- The Main packet comes first in every volume. In `.vol` files the RecvSlic packets come
+  first and the critical packets follow.
+- FileDesc packets do not follow Main's file-ID order.
+- **Empty files are silently dropped.** They get no FileDesc packet and no Main entry,
+  not even in the non-recovery set (fixture `tests/fixtures/withempty/`).
+
+## Ambiguities found in the spec
+
+1. The header MD5 note ("includes the length as if it were appended") is unclear. In
+   practice the MD5 covers bytes `[32, length)`.
+2. The Recovery Set ID is called "an MD5 Hash of certain values" in one place and the
+   MD5 of the Main body in another. Implementations use the Main body.
+3. The File ID hash does not say whether the name's NUL padding is included. In
+   practice it is not.
+4. "16k" is not defined (16 000 or 16 384). **Observed:** it is 16 384 bytes, and a
+   shorter file is hashed whole.
+5. The sort order of file IDs in Main ("numeric value") gives no byte order.
+   **Observed:** par2cmdline sorts them as 16-byte **little-endian** integers (the
+   big-endian order does not match `tests/fixtures/basic`). This matters for creation.
+6. The recovery exponent is a `u32` field but the text speaks of 16-bit exponents.
+7. The byte order of 16-bit words in slice data is not stated.
+8. Volume naming: the spec uses `volXX-YY` (exponent range) but par2cmdline uses
+   `volXX+YY` (first exponent + count).
+9. The spec allows a non-recovery set, but par2cmdline drops empty files instead of
+   listing them there.
+10. "CRC32 as specified by CCITT" conflicts with "same as Ethernet/PKZIP". The PKZIP
+    variant is the one used.
+11. The spec gives no rule for conflicting duplicates (two valid packets with the same
+    type and file ID but different contents).

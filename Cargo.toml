@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/oxipar-core", "crates/oxipar-cli"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+oxipar-core = { path = "crates/oxipar-core", version = "0.1.0" }
+md-5 = "0.10"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,43 @@
+# Test fixtures
+
+All `.par2` files here were generated with **par2cmdline 2.0.0**. They are not
+hand-crafted. The input data is deterministic, so the fixtures can be regenerated.
+
+## `basic/`
+
+Three input files, 4096-byte slices, 10% redundancy (2 recovery slices), 2 volumes:
+
+- `random.bin`: 50 000 pseudo-random bytes (13 slices, the last one partial)
+- `sub/notes.txt`: 300 text lines in a subdirectory (16 090 bytes)
+- `small.txt`: 14 bytes (a single, mostly padding slice)
+
+```sh
+cd tests/fixtures/basic
+par2 create -r10 -s4096 -n2 basic.par2 random.bin sub/notes.txt small.txt
+```
+
+## `withempty/`
+
+An empty file next to two small ones, 1024-byte slices, 50% redundancy. par2cmdline
+leaves `empty.dat` out of the set entirely.
+
+```sh
+cd tests/fixtures/withempty
+head -c 3000 ../basic/random.bin > part.bin
+cp ../basic/small.txt . && : > empty.dat
+par2 create -r50 -s1024 -n2 withempty.par2 small.txt empty.dat part.bin
+```
+
+## Regenerating the input data
+
+```sh
+python3 -c '
+import random
+r = random.Random(20261220)
+open("random.bin","wb").write(bytes(r.getrandbits(8) for _ in range(50_000)))
+open("sub/notes.txt","w").write("".join(f"line {i}: the quick brown fox jumps over the lazy dog\n" for i in range(300)))
+open("small.txt","w").write("hello, oxipar\n")
+'
+```
+
+Every `.par2` file must pass `par2 verify` against the data next to it.

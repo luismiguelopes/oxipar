@@ -1,0 +1,23 @@
+[package]
+name = "oxipar-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxipar-core = { path = "../crates/oxipar-core" }
+
+# Kept out of the main workspace: it needs nightly and cargo-fuzz.
+[workspace]
+
+[[bin]]
+name = "parse_packets"
+path = "fuzz_targets/parse_packets.rs"
+test = false
+doc = false
+bench = false
