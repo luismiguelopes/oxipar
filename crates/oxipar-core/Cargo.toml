@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["simd"]
+# Run-time selection of CPU-specific kernel builds (AVX2). This is the only use of
+# `unsafe` in oxipar. Without it, the crate is built with `forbid(unsafe_code)`.
+simd = []
+
 [dependencies]
 md-5.workspace = true
 crc32fast.workspace = true

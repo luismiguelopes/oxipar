@@ -12,37 +12,56 @@ Creating a set has two costs:
 
 ## Encoder design (Phase 5)
 
-`crates/oxipar-core/src/encoder.rs`. It has no `unsafe` code and no SIMD
-intrinsics. Every hot loop works on plain `[u16; 256]` arrays, which the compiler
+`crates/oxipar-core/src/encoder.rs`. The kernel is safe Rust without SIMD
+intrinsics. Every hot loop works on plain `[u16; 128]` arrays, which the compiler
 vectorises.
 
-- **Nibble multiples.** For each 512-byte chunk of an input slice, compute once the
+- **Nibble multiples.** For each 256-byte chunk of an input slice, compute once the
   64 values `x * (n << 4k)` for `k` in 0..4 and `n` in 0..16. Any product `f * x` is
   then 4 XORs per word, one table per nibble of `f`. The precomputation (76 passes)
   is shared by all `R` outputs. With fewer than 12 outputs, the encoder XORs the 16
   doublings `x * 2^j` for the bits set in `f` instead.
-- **Cache blocking.** Inputs are buffered in batches of up to 32 MiB. For each chunk
-  position, the encoder walks the inputs of the batch and the outputs. The output
-  chunks (`R x 512` bytes) stay in L2, and the 64 multiples (32 KiB) stay in L1.
-- **Threads.** Each thread owns a contiguous stripe of every output slice, so there
-  is no locking. The batch is encoded on a background thread while the main thread
-  reads and hashes the next batch.
+- **Cache blocking and layout.** Inputs are buffered in batches of up to 32 MiB.
+  Batches and outputs are stored chunk-major: all input chunks for one chunk
+  position, then all output chunks for it, are contiguous. Memory is then read in
+  long sequential runs that the hardware prefetcher follows; with per-slice buffers,
+  the kernel stalled on memory and ran at less than half speed. The output chunks
+  (`R x 256` bytes) stay in L2, and the 64 multiples (16 KiB) stay in L1.
+- **Threads.** Each thread owns a contiguous run of chunk positions, so there is no
+  locking. The batch is encoded on a background thread while the main thread reads
+  and hashes the next batch. The default is one thread per physical core
+  (`cpus.rs`): two hyper-threads on one core compete for its L1 cache, and 8
+  threads were about 15% slower than 4 on a 4-core/8-thread CPU.
+- **Run-time AVX2 (Phase 5b).** With the `simd` feature (default), `simd.rs` compiles
+  the same kernel a second time with AVX2 enabled and calls it when the CPU has
+  AVX2. Calling that build is the only `unsafe` in oxipar. It needs `unsafe` only
+  because running it on a CPU without AVX2 would be undefined behaviour, and the
+  call is guarded by `is_x86_feature_detected!`. On aarch64, NEON is always present,
+  so the generic build already uses it.
 - **Hashing.** Slice MD5 and CRC32 run on up to 4 helper threads. The whole-file MD5
   stays on the main thread, because it is sequential by nature.
 
 The previous single-threaded encoder is kept as `recovery::ReferenceEncoder`. The
 fast encoder is tested against it on odd sizes, partial slices, small and large
-`R`, and 1, 3 or 8 threads. Output stays byte-identical to par2cmdline (Phase 4
-tests).
+`R`, and 1, 3 or 8 threads, and the AVX2 build is tested against the generic one.
+Output stays byte-identical to par2cmdline (Phase 4 tests).
 
 Kernel micro-benchmark (one core, i7-8569U, multiply-accumulate throughput per
 (input, output) pair):
 
-| Kernel                                 | SSE2 (default) | AVX2 (`target-cpu=native`) |
-|----------------------------------------|---------------:|---------------------------:|
-| 2 x 256 tables (Phase 3)               |       2.0 GB/s |                   1.4 GB/s |
-| Bit-sliced shift/XOR                   |       2.3 GB/s |                   4.0 GB/s |
-| **Nibble multiples (Phase 5)**         |  **11.6 GB/s** |                **25 GB/s** |
+| Kernel                                 | SSE2 (generic) | AVX2 |
+|----------------------------------------|---------------:|-----:|
+| 2 x 256 tables (Phase 3)               |       2.0 GB/s | 1.4 GB/s |
+| Bit-sliced shift/XOR                   |       2.3 GB/s | 4.0 GB/s |
+| **Nibble multiples (Phase 5)**         |  **11.6 GB/s** | **25 GB/s** |
+
+Whole encoder, no I/O (2000 slices of 262 KiB, 200 recovery slices):
+
+| Version                            | 1 thread  | 4 threads |
+|------------------------------------|----------:|----------:|
+| Phase 5, per-slice buffers, SSE2   | 11.5 GB/s | 34.8 GB/s |
+| Chunk-major layout, SSE2           | 15.3 GB/s | 45.1 GB/s |
+| Chunk-major layout, AVX2           | 25.3 GB/s | 80.7 GB/s |
 
 ## Results
 
@@ -52,30 +71,27 @@ par2cmdline-turbo 1.5.0 and ParPar 0.4.6 (official release binaries).
 
 | Input   | Redundancy | oxipar | par2cmdline | par2cmdline-turbo | ParPar |
 |---------|-----------:|-------:|------------:|------------------:|-------:|
-| 100 MiB |         5% | 0.54 s |      1.55 s |            0.33 s | 0.43 s |
-| 100 MiB |        10% | 0.77 s |      3.34 s |            0.45 s | 0.57 s |
-| 100 MiB |        30% | 2.05 s |      9.84 s |            1.05 s | 1.20 s |
-| 512 MiB |         5% | 2.66 s |      8.50 s |            1.40 s | 1.46 s |
-| 512 MiB |        10% | 3.95 s |     16.06 s |            2.18 s | 1.97 s |
-| 512 MiB |        30% | 12.0 s |      49.4 s |            5.32 s | 5.31 s |
+| 100 MiB |         5% | 0.40 s |      1.83 s |            0.33 s | 0.43 s |
+| 100 MiB |        10% | 0.46 s |      3.39 s |            0.46 s | 0.64 s |
+| 100 MiB |        30% | 1.16 s |      9.65 s |            1.10 s | 1.26 s |
+| 512 MiB |         5% | 1.56 s |      8.39 s |            1.40 s | 1.47 s |
+| 512 MiB |        10% | 2.17 s |     16.22 s |            2.09 s | 2.03 s |
+| 512 MiB |        30% | 5.13 s |     49.69 s |            5.38 s | 5.30 s |
 
-oxipar is 3-5x faster than par2cmdline, and about 1.7-2.3x slower than
-par2cmdline-turbo and ParPar. Both use hand-written SIMD (PSHUFB "shuffle" kernels
-with AVX2), selected at run time. Repeated runs vary by about 10-20% on this laptop.
-
-Thread scaling (512 MiB, 10%): 9.2 s with 1 thread (already faster than par2cmdline
-with all threads), 5.4 s with 2, 3.8 s with 4, 3.6 s with 8. Building with
-`RUSTFLAGS="-C target-cpu=native"` (AVX2) saves another 20-30%. Fat LTO made no
-measurable difference.
+oxipar is 4-10x faster than par2cmdline and within about 10% of par2cmdline-turbo
+and ParPar, sometimes ahead. Repeated runs vary by about 10-20% on this laptop.
+Before Phase 5b (per-slice buffers, SSE2 only, 8 threads), 512 MiB at 10% took
+3.95 s.
 
 ## Known limits and next steps
 
 - **Memory:** all `R` recovery slices are held in memory (`R x slice size`, e.g.
   ~53 MB for 512 MiB at 10%), plus up to 64 MiB of buffered input.
   par2cmdline-style passes under a memory limit (`-m`) are not implemented.
-- **Portable binaries use SSE2 only.** Using AVX2 or NEON at run time, with
-  detection, needs a small amount of `unsafe` (calling a `#[target_feature]`
-  function), which the project currently forbids. Without `unsafe`, the
-  alternative is to ship a separate x86-64-v3 build.
+- **Hand-written shuffle kernels** (PSHUFB/TBL, as in ParPar and par2cmdline-turbo)
+  were not needed to reach their speed on this machine. They might still help on
+  CPUs where the autovectorised kernel is weaker, at the cost of more `unsafe`.
+- **AVX-512 and GFNI** builds could be added to `simd.rs` the same way as AVX2,
+  but this machine cannot test them.
 - **Whole-file MD5** is sequential per file. With many files, files could be
   hashed in parallel.

@@ -23,7 +23,9 @@
 //! reported and skipped without stopping the scan. Recovery slice data is never
 //! loaded into memory: only its location is recorded.
 
-#![forbid(unsafe_code)]
+// `unsafe` is forbidden, except in the `simd` module when the `simd` feature is on.
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_code))]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
@@ -31,6 +33,7 @@
 #![warn(missing_docs)]
 
 pub mod body;
+pub mod cpus;
 pub mod create;
 pub mod encoder;
 mod error;
@@ -41,6 +44,8 @@ pub mod packet;
 pub mod recovery;
 pub mod scanner;
 mod set;
+#[cfg(feature = "simd")]
+pub mod simd;
 mod volume;
 
 pub use body::{

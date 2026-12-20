@@ -1,10 +1,10 @@
 //! Fast, multi-threaded Reed-Solomon encoder.
 //!
 //! The work is `R x N` multiply-accumulates of whole slices (`R` recovery slices,
-//! `N` input slices). Three ideas make it fast without `unsafe` or SIMD intrinsics:
+//! `N` input slices). Three ideas make it fast without SIMD intrinsics:
 //!
 //! 1. **Shared precomputation.** Every input slice is multiplied by `R` different
-//!    factors. For each 512-byte chunk of an input, the encoder computes once the 64
+//!    factors. For each 256-byte chunk of an input, the encoder computes once the 64
 //!    "nibble multiples" `x * (n << 4k)` (`k` in 0..4, `n` in 0..16). Each of the
 //!    `R` products then costs 4 XORs per word:
 //!    `f*x = M[0][f & 15] ^ M[1][(f>>4) & 15] ^ M[2][(f>>8) & 15] ^ M[3][f>>12]`.
@@ -12,20 +12,32 @@
 //!    instead XORs together the doublings `x * 2^j` for the bits set in `f`.
 //! 2. **Cache blocking.** Inputs are buffered in batches. For one chunk position,
 //!    the encoder walks every input of the batch and every output. The output chunks
-//!    (`R * 512` bytes) stay in L2, and the multiples of the current input (32 KiB)
-//!    stay in L1.
-//! 3. **Threads.** The slice is cut into contiguous stripes, one per thread. Each
-//!    thread owns its stripe of every output, so no synchronisation is needed.
+//!    (`R * 256` bytes) stay in L2, and the multiples of the current input (16 KiB)
+//!    stay in L1. Batches and outputs are stored chunk-major, so everything one
+//!    chunk position needs is contiguous in memory.
+//! 3. **Threads.** The chunk positions are cut into contiguous runs, one per thread.
+//!    Each thread owns its run of every output, so no synchronisation is needed.
 //!
-//! All loops are over plain `u16` arrays, which the compiler vectorises (SSE2 on
-//! any x86-64, AVX2 when built with `-C target-cpu=native`).
+//! All loops are over plain `u16` arrays, which the compiler vectorises: SSE2 on any
+//! x86-64, NEON on aarch64. On x86-64 with the `simd` feature (on by default), an
+//! AVX2 build of the same code is selected at run time (see `crate::simd`).
 
 use std::thread;
 
 use crate::gf16::{input_constant_logs, recovery_factor};
 
-/// Words (u16) per chunk: 512 bytes.
-const WORDS: usize = 256;
+#[cfg(feature = "simd")]
+use crate::simd::encode_chunks;
+
+/// Without the `simd` feature, only the generic build exists.
+#[cfg(not(feature = "simd"))]
+fn encode_chunks(outputs: &mut [u16], inputs: &[u16], stride: usize, factors: &[Vec<u16>]) {
+    encode_chunks_generic(outputs, inputs, stride, factors);
+}
+
+/// Words (u16) per chunk: 256 bytes. Small enough that the 64 nibble multiples
+/// (16 KiB) fit twice in a 32 KiB L1 cache, for two hyper-threads.
+const WORDS: usize = 128;
 /// With at least this many recovery slices, the nibble-multiple tables pay off.
 const NIBBLE_THRESHOLD: usize = 12;
 /// Upper bound on the memory used to buffer one batch of input slices (two batches
@@ -37,6 +49,7 @@ const MAX_BATCH: usize = 256;
 type Chunk = [u16; WORDS];
 
 /// `dst = src * 2` in GF(2^16), word by word.
+#[inline(always)]
 fn double(dst: &mut Chunk, src: &Chunk) {
     for (d, &s) in dst.iter_mut().zip(src) {
         let carry = ((s as i16) >> 15) as u16;
@@ -44,6 +57,7 @@ fn double(dst: &mut Chunk, src: &Chunk) {
     }
 }
 
+#[inline(always)]
 fn xor_into(dst: &mut Chunk, a: &Chunk, b: &Chunk) {
     for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
         *d = x ^ y;
@@ -65,6 +79,7 @@ impl Scratch {
     }
 
     /// `doublings[j] = x * 2^j`.
+    #[inline(always)]
     fn load(&mut self, x: &Chunk) {
         self.doublings[0] = *x;
         for j in 1..16 {
@@ -74,6 +89,7 @@ impl Scratch {
     }
 
     /// `multiples[16k + n] = x * (n << 4k)`, from the doublings.
+    #[inline(always)]
     fn build_multiples(&mut self) {
         for k in 0..4 {
             let base = 16 * k;
@@ -92,6 +108,7 @@ impl Scratch {
     }
 
     /// `acc ^= f * x` using the nibble multiples (4 XORs per word).
+    #[inline(always)]
     fn apply_multiples(&self, acc: &mut Chunk, f: u16) {
         let m = &self.multiples;
         let t0 = &m[(f & 15) as usize];
@@ -104,6 +121,7 @@ impl Scratch {
     }
 
     /// `acc ^= f * x` using the doublings (one XOR per bit set in `f`).
+    #[inline(always)]
     fn apply_doublings(&self, acc: &mut Chunk, f: u16) {
         let mut bits = f;
         while bits != 0 {
@@ -116,30 +134,42 @@ impl Scratch {
     }
 }
 
-/// Encodes one stripe: `outputs[o] ^= sum_i factors[i][o] * inputs[i]`, chunk by chunk.
-/// Every slice here has the same length, a multiple of `WORDS`.
-fn encode_stripe(outputs: &mut [&mut [u16]], inputs: &[&[u16]], factors: &[Vec<u16>]) {
-    let use_multiples = outputs.len() >= NIBBLE_THRESHOLD;
+/// Encodes a run of chunk positions.
+///
+/// `outputs` holds, for each chunk position, the chunks of all `factors[0].len()`
+/// outputs one after another. `inputs` holds, for each chunk position, `stride`
+/// input chunks one after another, of which the first `factors.len()` are in use.
+/// Both layouts keep everything one chunk position needs contiguous in memory.
+///
+/// This is the generic build: [`encode_chunks`] picks a CPU-specific build of the same
+/// code when one is available.
+#[inline(always)]
+pub(crate) fn encode_chunks_generic(
+    outputs: &mut [u16],
+    inputs: &[u16],
+    stride: usize,
+    factors: &[Vec<u16>],
+) {
+    let count = factors.first().map_or(0, Vec::len);
+    if count == 0 {
+        return;
+    }
+    let use_multiples = count >= NIBBLE_THRESHOLD;
     let mut scratch = Scratch::new();
-    let len = inputs.first().map_or(0, |i| i.len());
-    for start in (0..len).step_by(WORDS) {
-        let range = start..start + WORDS;
-        for (input, row) in inputs.iter().zip(factors) {
-            let Some(x) = input
-                .get(range.clone())
-                .and_then(|s| <&Chunk>::try_from(s).ok())
-            else {
+    for (out_group, in_group) in outputs
+        .chunks_exact_mut(count * WORDS)
+        .zip(inputs.chunks_exact(stride * WORDS))
+    {
+        for (input, row) in in_group.chunks_exact(WORDS).zip(factors) {
+            let Ok(x) = <&Chunk>::try_from(input) else {
                 continue;
             };
             scratch.load(x);
             if use_multiples {
                 scratch.build_multiples();
             }
-            for (out, &f) in outputs.iter_mut().zip(row) {
-                let Some(acc) = out
-                    .get_mut(range.clone())
-                    .and_then(|s| <&mut Chunk>::try_from(s).ok())
-                else {
+            for (out, &f) in out_group.chunks_exact_mut(WORDS).zip(row) {
+                let Ok(acc) = <&mut Chunk>::try_from(out) else {
                     continue;
                 };
                 if use_multiples {
@@ -152,41 +182,39 @@ fn encode_stripe(outputs: &mut [&mut [u16]], inputs: &[&[u16]], factors: &[Vec<u
     }
 }
 
+/// A batch of input slices in chunk-major layout (see [`encode_chunks`]).
+#[derive(Debug)]
+struct Batch {
+    /// Global input slice numbers, in slot order.
+    indices: Vec<usize>,
+    /// `chunks x capacity x WORDS` words.
+    data: Vec<u16>,
+}
+
 /// Multiplies a batch of inputs into the outputs, using up to `threads` threads.
 fn encode_batch(
-    outputs: &mut [Vec<u16>],
-    batch: &[(usize, Vec<u16>)],
+    outputs: &mut [u16],
+    batch: &Batch,
+    capacity: usize,
     factors: &[Vec<u16>],
-    padded_words: usize,
+    chunks: usize,
     threads: usize,
 ) {
-    let chunks = padded_words / WORDS;
-    let chunks_per_thread = chunks.div_ceil(threads.clamp(1, chunks.max(1)));
-    let stripe = chunks_per_thread * WORDS;
-    // Rounding the stripe up can leave fewer stripes than requested threads.
-    let threads = chunks.div_ceil(chunks_per_thread);
-
-    // Give every thread its own stripe of every output.
-    let mut per_thread: Vec<Vec<&mut [u16]>> = (0..threads).map(|_| Vec::new()).collect();
-    for out in outputs.iter_mut() {
-        for (t, part) in out.chunks_mut(stripe).enumerate() {
-            per_thread[t].push(part);
-        }
-    }
+    let count = factors.first().map_or(0, Vec::len);
+    let per_thread = chunks.div_ceil(threads.clamp(1, chunks.max(1))).max(1);
     thread::scope(|scope| {
-        for (t, mut outs) in per_thread.into_iter().enumerate() {
-            let range = t * stripe..((t + 1) * stripe).min(padded_words);
-            scope.spawn(move || {
-                let inputs: Vec<&[u16]> = batch.iter().map(|(_, w)| &w[range.clone()]).collect();
-                encode_stripe(&mut outs, &inputs, factors);
-            });
+        for (outs, ins) in outputs
+            .chunks_mut(per_thread * count * WORDS)
+            .zip(batch.data.chunks(per_thread * capacity * WORDS))
+        {
+            scope.spawn(move || encode_chunks(outs, ins, capacity, factors));
         }
     });
 }
 
-/// What a background batch job hands back: the outputs and the input buffers,
-/// which are reused for the next batch.
-type JobResult = (Vec<Vec<u16>>, Vec<(usize, Vec<u16>)>);
+/// What a background batch job hands back: the outputs and the batch, whose buffer
+/// is reused.
+type JobResult = (Vec<u16>, Batch);
 
 /// Accumulates recovery slices while input slices are fed to it.
 ///
@@ -196,29 +224,31 @@ type JobResult = (Vec<Vec<u16>>, Vec<(usize, Vec<u16>)>);
 #[derive(Debug)]
 pub struct RecoveryEncoder {
     slice_size: usize,
-    /// Slice length in words, rounded up to a whole number of chunks.
-    padded_words: usize,
+    /// Chunks per slice (the slice is zero-padded to a whole number of chunks).
+    chunks: usize,
     exponents: Vec<u32>,
     constant_logs: Vec<u16>,
-    /// The outputs, unless a background job currently owns them.
-    outputs: Option<Vec<Vec<u16>>>,
+    /// All outputs in chunk-major layout, unless a background job owns them.
+    outputs: Option<Vec<u16>>,
     /// The batch being encoded in the background, if any.
     job: Option<thread::JoinHandle<JobResult>>,
-    batch: Vec<(usize, Vec<u16>)>,
-    /// Input buffers ready for reuse.
-    spare: Vec<Vec<u16>>,
+    /// The batch being filled.
+    batch: Batch,
+    /// A batch buffer ready for reuse.
+    spare: Option<Vec<u16>>,
+    /// Input slices per batch.
     batch_limit: usize,
     threads: usize,
 }
 
 impl RecoveryEncoder {
     /// Prepares an encoder for `input_slices` input slices of `slice_size` bytes,
-    /// producing one recovery slice per exponent. Uses all available CPUs.
+    /// producing one recovery slice per exponent. Uses one thread per physical core.
     ///
     /// Memory use is about `exponents.len() * slice_size` bytes for the outputs, plus
     /// up to 2 x 32 MiB of buffered input.
     pub fn new(slice_size: usize, input_slices: usize, exponents: Vec<u32>) -> Self {
-        let threads = thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = crate::cpus::default_threads();
         Self::with_threads(slice_size, input_slices, exponents, threads)
     }
 
@@ -229,18 +259,21 @@ impl RecoveryEncoder {
         exponents: Vec<u32>,
         threads: usize,
     ) -> Self {
-        let padded_words = slice_size.div_ceil(2).div_ceil(WORDS).max(1) * WORDS;
-        let outputs = exponents.iter().map(|_| vec![0u16; padded_words]).collect();
-        let batch_limit = (BATCH_BYTES / (2 * padded_words)).clamp(1, MAX_BATCH);
+        let chunks = slice_size.div_ceil(2 * WORDS).max(1);
+        let outputs = vec![0u16; chunks * exponents.len() * WORDS];
+        let batch_limit = (BATCH_BYTES / (2 * chunks * WORDS)).clamp(1, MAX_BATCH);
         Self {
             slice_size,
-            padded_words,
+            chunks,
             exponents,
             constant_logs: input_constant_logs(input_slices),
             outputs: Some(outputs),
             job: None,
-            batch: Vec::new(),
-            spare: Vec::new(),
+            batch: Batch {
+                indices: Vec::new(),
+                data: Vec::new(),
+            },
+            spare: None,
             batch_limit,
             threads: threads.max(1),
         }
@@ -253,24 +286,35 @@ impl RecoveryEncoder {
         if index >= self.constant_logs.len() || self.exponents.is_empty() {
             return;
         }
+        let capacity = self.batch_limit;
+        if self.batch.data.is_empty() {
+            self.batch.data = self
+                .spare
+                .take()
+                .unwrap_or_else(|| vec![0u16; self.chunks * capacity * WORDS]);
+        }
+        let slot = self.batch.indices.len();
         let data = &data[..data.len().min(self.slice_size)];
-        let mut words = self
-            .spare
-            .pop()
-            .unwrap_or_else(|| vec![0u16; self.padded_words]);
-        let mut pairs = data.chunks_exact(2);
-        let mut filled = 0;
-        for (w, pair) in words.iter_mut().zip(&mut pairs) {
-            *w = u16::from_le_bytes([pair[0], pair[1]]);
-            filled += 1;
+        let mut bytes = data.chunks(2 * WORDS);
+        for group in self.batch.data.chunks_exact_mut(capacity * WORDS) {
+            let Some(dst) = group.get_mut(slot * WORDS..(slot + 1) * WORDS) else {
+                continue;
+            };
+            let src = bytes.next().unwrap_or_default();
+            let mut pairs = src.chunks_exact(2);
+            let mut filled = 0;
+            for (w, pair) in dst.iter_mut().zip(&mut pairs) {
+                *w = u16::from_le_bytes([pair[0], pair[1]]);
+                filled += 1;
+            }
+            if let [last] = pairs.remainder() {
+                dst[filled] = u16::from(*last);
+                filled += 1;
+            }
+            dst[filled..].fill(0);
         }
-        if let [last] = pairs.remainder() {
-            words[filled] = u16::from(*last);
-            filled += 1;
-        }
-        words[filled..].fill(0);
-        self.batch.push((index, words));
-        if self.batch.len() >= self.batch_limit {
+        self.batch.indices.push(index);
+        if self.batch.indices.len() >= capacity {
             self.flush();
         }
     }
@@ -281,7 +325,7 @@ impl RecoveryEncoder {
             match job.join() {
                 Ok((outputs, batch)) => {
                     self.outputs = Some(outputs);
-                    self.spare.extend(batch.into_iter().map(|(_, w)| w));
+                    self.spare = Some(batch.data);
                 }
                 // A worker panicked: that is a bug, so let the panic continue.
                 Err(payload) => std::panic::resume_unwind(payload),
@@ -291,27 +335,34 @@ impl RecoveryEncoder {
 
     /// Starts encoding the buffered inputs in the background.
     fn flush(&mut self) {
-        if self.batch.is_empty() {
+        if self.batch.indices.is_empty() {
             return;
         }
         self.wait();
         let Some(mut outputs) = self.outputs.take() else {
             return;
         };
-        let batch = std::mem::take(&mut self.batch);
+        let batch = std::mem::replace(
+            &mut self.batch,
+            Batch {
+                indices: Vec::new(),
+                data: Vec::new(),
+            },
+        );
         let factors: Vec<Vec<u16>> = batch
+            .indices
             .iter()
-            .map(|(index, _)| {
-                let log = self.constant_logs[*index];
+            .map(|&index| {
+                let log = self.constant_logs[index];
                 self.exponents
                     .iter()
                     .map(|&e| recovery_factor(log, e))
                     .collect()
             })
             .collect();
-        let (padded_words, threads) = (self.padded_words, self.threads);
+        let (capacity, chunks, threads) = (self.batch_limit, self.chunks, self.threads);
         self.job = Some(thread::spawn(move || {
-            encode_batch(&mut outputs, &batch, &factors, padded_words, threads);
+            encode_batch(&mut outputs, &batch, capacity, &factors, chunks, threads);
             (outputs, batch)
         }));
     }
@@ -320,14 +371,21 @@ impl RecoveryEncoder {
     pub fn finish(mut self) -> Vec<(u32, Vec<u8>)> {
         self.flush();
         self.wait();
-        let size = self.slice_size;
+        let count = self.exponents.len();
         let outputs = self.outputs.take().unwrap_or_default();
+        let mut slices: Vec<Vec<u8>> = (0..count)
+            .map(|_| Vec::with_capacity(self.chunks * 2 * WORDS))
+            .collect();
+        for group in outputs.chunks_exact(count.max(1) * WORDS) {
+            for (slice, chunk) in slices.iter_mut().zip(group.chunks_exact(WORDS)) {
+                slice.extend(chunk.iter().flat_map(|w| w.to_le_bytes()));
+            }
+        }
         std::mem::take(&mut self.exponents)
             .into_iter()
-            .zip(outputs)
-            .map(|(e, words)| {
-                let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                bytes.truncate(size);
+            .zip(slices)
+            .map(|(e, mut bytes)| {
+                bytes.truncate(self.slice_size);
                 (e, bytes)
             })
             .collect()
@@ -387,6 +445,33 @@ mod tests {
             );
             check(1028, &[1028, 1027, 2, 1000, 1028, 600], 20, threads);
             check(4096 * 3 + 4, &[12_292, 9_999, 1, 12_292], 40, threads);
+        }
+    }
+
+    /// The kernel build chosen at run time (AVX2 on most x86-64 CPUs) must give
+    /// exactly the generic build's result.
+    #[test]
+    fn dispatched_kernel_matches_generic() {
+        for (count, stride, used) in [(3, 4, 4), (20, 5, 3), (NIBBLE_THRESHOLD, 2, 2)] {
+            let chunks = 3;
+            let inputs: Vec<u16> = pseudo_random(chunks * stride * WORDS * 2, 7)
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            let factors: Vec<Vec<u16>> = (0..used)
+                .map(|i| {
+                    (0..count)
+                        .map(|o| (i * 7919 + o * 104_729 + 1) as u16)
+                        .collect()
+                })
+                .collect();
+            let start: Vec<u16> = (0..chunks * count * WORDS).map(|i| i as u16).collect();
+            let mut generic = start.clone();
+            encode_chunks_generic(&mut generic, &inputs, stride, &factors);
+            let mut dispatched = start.clone();
+            encode_chunks(&mut dispatched, &inputs, stride, &factors);
+            assert_eq!(generic, dispatched, "count {count}");
+            assert_ne!(generic, start);
         }
     }
 

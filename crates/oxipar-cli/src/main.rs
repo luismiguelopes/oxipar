@@ -53,7 +53,7 @@ enum Command {
         /// Make the recovery files (nearly) equal in size instead of doubling.
         #[arg(short = 'u', long)]
         uniform: bool,
-        /// Threads for the recovery computation (default: every CPU).
+        /// Threads for the recovery computation (default: one per physical core).
         #[arg(short = 't', long)]
         threads: Option<usize>,
         /// Directory the stored file names are relative to.

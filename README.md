@@ -13,8 +13,12 @@ oxipar aims to fill.
 **Phase 5 of 5: fast creation.** `oxipar create` writes the index `.par2` and the
 recovery volumes. par2cmdline verifies and repairs with them, and for the same input
 and options the files are byte-identical to par2cmdline's (except for the Creator
-packet). The multi-threaded encoder is 3-5x faster than par2cmdline 2.0.0, without
-any `unsafe` code (see [docs/performance.md](docs/performance.md)).
+packet). Creation is 3-10x faster than par2cmdline 2.0.0, on par with
+par2cmdline-turbo and ParPar (see [docs/performance.md](docs/performance.md)).
+
+`unsafe` is forbidden everywhere except one small module (`oxipar-core/src/simd.rs`):
+three lines that pick an AVX2 build of the safe encoder kernel at run time. Building
+with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 
 | Phase | Scope | State |
 |------:|-------|-------|
@@ -22,7 +26,7 @@ any `unsafe` code (see [docs/performance.md](docs/performance.md)).
 | 2 | MD5/CRC32 hashing, Main/FileDesc/IFSC/Creator generation | done |
 | 3 | GF(2^16) arithmetic and recovery slice generation | done |
 | 4 | Cross-validation against par2cmdline | done |
-| 5 | Multi-threading, vectorised encoder, benchmarks | done (first pass) |
+| 5 | Multi-threading, vectorised encoder, run-time AVX2, benchmarks | done |
 
 ## Layout
 
@@ -49,8 +53,7 @@ oxipar inspect archive.par2
 
 The options follow par2cmdline: `-s`/`-b` for the slice size, `-r`/`-c` for the
 amount of recovery data, `-n`/`-u` for the volume layout, `-t` for threads.
-For the fastest binary on the machine that builds it, use
-`RUSTFLAGS="-C target-cpu=native" cargo build --release`. For the same files and
+By default oxipar uses one thread per physical core. For the same files and
 options, every file oxipar writes is byte-identical to the one par2cmdline writes,
 recovery data included, except for the Creator packet. Empty files are skipped with
 a warning, as par2cmdline does.

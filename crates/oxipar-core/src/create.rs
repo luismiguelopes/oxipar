@@ -8,7 +8,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::thread;
 
 use crate::body::SliceChecksum;
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
@@ -365,7 +364,7 @@ pub struct CreateOptions {
     pub base_path: Option<PathBuf>,
     /// Creator text. Defaults to [`default_creator`].
     pub creator: Option<String>,
-    /// Threads for the recovery computation. Defaults to every available CPU.
+    /// Threads for the recovery computation. Defaults to one per physical core.
     pub threads: Option<usize>,
 }
 
@@ -550,7 +549,7 @@ pub fn create_set(
     // 3. One pass over every file, in Main order: hashes and recovery data.
     let threads = options
         .threads
-        .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()))
+        .unwrap_or_else(crate::cpus::default_threads)
         .max(1);
     let mut encoder = (recovery_count > 0).then(|| {
         RecoveryEncoder::with_threads(
