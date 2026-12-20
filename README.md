@@ -10,7 +10,7 @@ oxipar aims to fill.
 
 ## Status
 
-**Phase 5 of 5: fast creation.** `oxipar create` writes the index `.par2` and the
+**Creation is done; verification and repair come next.** `oxipar create` writes the index `.par2` and the
 recovery volumes. par2cmdline verifies and repairs with them, and for the same input
 and options the files are byte-identical to par2cmdline's (except for the Creator
 packet). Creation is 3-10x faster than par2cmdline 2.0.0, on par with
@@ -27,6 +27,11 @@ with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 | 3 | GF(2^16) arithmetic and recovery slice generation | done |
 | 4 | Cross-validation against par2cmdline | done |
 | 5 | Multi-threading, vectorised encoder, run-time AVX2, benchmarks | done |
+| 6 | `oxipar verify` (own implementation) | next |
+| 7 | `oxipar repair` | planned |
+| 8 | Memory limit, recursion, large sets, Windows/Linux testing | planned |
+| 9 | Publication: crates.io, release binaries, public repository | planned |
+| 10 | PAR3, once the specification is final | later |
 
 ## Layout
 
