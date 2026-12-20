@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 oxipar-core = { path = "crates/oxipar-core", version = "0.1.0" }
 md-5 = "0.10"
+crc32fast = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 

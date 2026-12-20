@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use oxipar_core::{IssueKind, LoadResult, PacketDefect, RecoverySet, discover_volumes, load_files};
+use oxipar_core::{
+    CreateOptions, IssueKind, LoadResult, PacketDefect, RecoverySet, Slicing, create_index_file,
+    discover_volumes, load_files,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,6 +24,26 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Create the index .par2 file of a new set (no recovery data yet).
+    ///
+    /// Stored names are relative to the base path, which defaults to the output
+    /// file's directory. Empty files are skipped, as par2cmdline does.
+    Create {
+        /// Slice size in bytes (a multiple of 4).
+        #[arg(short = 's', long = "slice-size", conflicts_with = "slice_count")]
+        slice_size: Option<u64>,
+        /// Target number of input slices; the slice size is chosen to fit.
+        #[arg(short = 'b', long = "slice-count", default_value_t = oxipar_core::create::DEFAULT_SLICE_COUNT)]
+        slice_count: u64,
+        /// Directory the stored file names are relative to.
+        #[arg(short = 'B', long = "base-path")]
+        base_path: Option<PathBuf>,
+        /// The .par2 file to create (".par2" is appended if missing).
+        output: PathBuf,
+        /// The files to protect.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Show the contents of a PAR2 set.
     Inspect {
         /// A .par2 file. Its recovery volumes (`.volXX+YY.par2`) are loaded too.
@@ -36,11 +59,67 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Create {
+            slice_size,
+            slice_count,
+            base_path,
+            output,
+            files,
+        } => {
+            let slicing = match slice_size {
+                Some(size) => Slicing::Size(size),
+                None => Slicing::Count(slice_count),
+            };
+            create(output, files, slicing, base_path)
+        }
         Command::Inspect {
             file,
             extra,
             no_volumes,
         } => inspect(file, extra, no_volumes),
+    }
+}
+
+fn create(
+    mut output: PathBuf,
+    files: Vec<PathBuf>,
+    slicing: Slicing,
+    base_path: Option<PathBuf>,
+) -> ExitCode {
+    let has_ext = output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
+    if !has_ext {
+        let mut name = output.into_os_string();
+        name.push(".par2");
+        output = PathBuf::from(name);
+    }
+    let options = CreateOptions {
+        slicing,
+        base_path,
+        creator: None,
+    };
+    match create_index_file(&output, &files, &options) {
+        Ok(report) => {
+            for path in &report.skipped_empty {
+                eprintln!("warning: skipping empty file {}", path.display());
+            }
+            let set = &report.set;
+            println!("Created {}", output.display());
+            println!("Recovery set ID: {}", set.set_id);
+            println!("Slice size:      {} bytes", set.main.slice_size);
+            println!(
+                "Files:           {} ({} input slices)",
+                set.files.len(),
+                set.slice_count()
+            );
+            println!("Recovery slices: 0 (not implemented yet)");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
     }
 }
 

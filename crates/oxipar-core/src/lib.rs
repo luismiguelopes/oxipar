@@ -2,7 +2,8 @@
 //!
 //! A pure-Rust implementation of the PAR2 (Parity Volume Set 2.0) format.
 //!
-//! This version parses packets and aggregates them into recovery sets. Creation,
+//! This version parses packets, aggregates them into recovery sets, and creates the
+//! index file of a new set (without recovery slices yet). Recovery slice generation,
 //! verification and repair will follow.
 //!
 //! ```no_run
@@ -31,8 +32,10 @@
 #![warn(missing_docs)]
 
 pub mod body;
+pub mod create;
 mod error;
 pub mod hash;
+pub mod hashing;
 pub mod packet;
 pub mod scanner;
 mod set;
@@ -41,8 +44,12 @@ mod volume;
 pub use body::{
     CreatorPacket, FileDescPacket, IfscPacket, MainPacket, MalformedPacket, SliceChecksum,
 };
+pub use create::{
+    CreateError, CreateOptions, CreateReport, IndexSet, NewFile, Slicing, create_index_file,
+};
 pub use error::Error;
 pub use hash::{FileId, Md5Hash, RecoverySetId};
+pub use hashing::{FileHasher, FileHashes, hash_reader};
 pub use packet::{PacketHeader, PacketType};
 pub use scanner::{PacketDefect, PacketScanner, RecoverySliceRef, ScanEvent};
 pub use set::{

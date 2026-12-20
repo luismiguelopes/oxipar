@@ -10,12 +10,14 @@ oxipar aims to fill.
 
 ## Status
 
-**Phase 1 of 5: packet parsing.** Nothing is created, verified or repaired yet.
+**Phase 2 of 5: index file creation.** `oxipar create` writes the index `.par2`
+(file descriptions and slice checksums). That is enough for par2cmdline to *verify*
+the files, but recovery data, and therefore repair, comes in Phase 3.
 
 | Phase | Scope | State |
 |------:|-------|-------|
 | 1 | Workspace, packet parser, `oxipar inspect` | done |
-| 2 | MD5/CRC32 hashing, Main/FileDesc/IFSC/Creator generation | planned |
+| 2 | MD5/CRC32 hashing, Main/FileDesc/IFSC/Creator generation | done |
 | 3 | GF(2^16) arithmetic and recovery slice generation | planned |
 | 4 | Cross-validation against par2cmdline | planned |
 | 5 | SIMD, multi-threading, benchmarks | planned |
@@ -31,8 +33,17 @@ oxipar aims to fill.
 ## Usage
 
 ```sh
-cargo run -p oxipar-cli -- inspect tests/fixtures/basic/basic.par2
+# Create the index file (names are stored relative to the .par2 file's directory)
+oxipar create -s 4096 archive.par2 file1.bin dir/file2.txt
+oxipar create -b 2000 archive.par2 file1.bin   # or pick the slice size from a slice count
+
+# Show what a PAR2 set contains
+oxipar inspect archive.par2
 ```
+
+For the same files and slice size, the index file is byte-identical to the one
+par2cmdline writes, except for the Creator packet. Empty files are skipped with a
+warning, as par2cmdline does.
 
 `inspect` loads the given file and its recovery volumes (`name.volXX+YY.par2`).
 It prints the recovery set ID, the slice size, the files (name, size, MD5), the

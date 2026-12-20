@@ -1,0 +1,560 @@
+//! Creation of the critical packets (Main, File Description, IFSC, Creator) and of
+//! the index `.par2` file.
+//!
+//! The packet layout and order follow par2cmdline. For the same input files and slice
+//! size, the Main, File Description and IFSC packets are byte-identical to the ones
+//! par2cmdline writes.
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Component, Path, PathBuf};
+
+use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket};
+use crate::hash::{FileId, RecoverySetId, md5};
+use crate::hashing::{FileHashes, hash_reader};
+use crate::packet::{PacketType, encode_packet};
+
+/// Maximum number of input slices in a recovery set (16-bit Reed-Solomon, as
+/// restricted by the spec's choice of constants).
+pub const MAX_SLICES: u64 = 32768;
+
+/// Default target number of input slices, the same default par2cmdline uses.
+pub const DEFAULT_SLICE_COUNT: u64 = 2000;
+
+/// Errors specific to creating a recovery set.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CreateError {
+    /// No input files were given, or all of them were empty.
+    #[error("no non-empty input files")]
+    NoFiles,
+    /// The slice size is zero or not a multiple of 4.
+    #[error("slice size {0} is not a positive multiple of 4")]
+    InvalidSliceSize(u64),
+    /// The input needs more slices than PAR2 allows.
+    #[error("{slices} input slices exceed the PAR2 limit of 32768; use a larger slice size")]
+    TooManySlices {
+        /// The number of slices the input needs.
+        slices: u64,
+    },
+    /// The requested slice count is lower than the number of files (each file needs
+    /// at least one slice).
+    #[error("a slice count of {count} is too low for {files} files")]
+    SliceCountTooLow {
+        /// The requested slice count.
+        count: u64,
+        /// The number of non-empty files.
+        files: usize,
+    },
+    /// A file name cannot be stored in a PAR2 set.
+    #[error("invalid file name {name:?}: {reason}")]
+    InvalidName {
+        /// The offending name or path.
+        name: String,
+        /// Why it was rejected.
+        reason: &'static str,
+    },
+    /// Two input files map to the same name in the set.
+    #[error("file name {0:?} appears more than once")]
+    DuplicateName(String),
+    /// The hashes given for a file do not match the slice size.
+    #[error("hashes of {0:?} were computed with a different slice size")]
+    SliceMismatch(String),
+    /// An empty file was passed to [`IndexSet::new`]. Empty files carry no data,
+    /// and par2cmdline leaves them out of the set, so they must be filtered first.
+    #[error("{0:?} is empty; empty files cannot be part of a recovery set")]
+    EmptyFile(String),
+    /// The output file already exists.
+    #[error("{0} already exists")]
+    OutputExists(PathBuf),
+    /// An I/O error.
+    #[error(transparent)]
+    Io(#[from] crate::Error),
+}
+
+/// The default Creator text.
+pub fn default_creator() -> String {
+    format!("Created by oxipar version {}.", env!("CARGO_PKG_VERSION"))
+}
+
+/// Checks a PAR2 file name: relative, `/`-separated, without `.`, `..` or empty
+/// components, and without NUL bytes.
+pub fn validate_name(name: &str) -> Result<(), CreateError> {
+    let bad = |reason| {
+        Err(CreateError::InvalidName {
+            name: name.to_owned(),
+            reason,
+        })
+    };
+    if name.is_empty() {
+        return bad("empty name");
+    }
+    if name.contains('\0') {
+        return bad("contains a NUL byte");
+    }
+    if name.starts_with('/') {
+        return bad("absolute path");
+    }
+    if name.contains('\\') {
+        return bad("contains a backslash; use '/' as the separator");
+    }
+    if name
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return bad("empty, '.' or '..' path component");
+    }
+    Ok(())
+}
+
+/// Converts `path` to the name it gets in the set: relative to `base`, with `/` as
+/// the separator. Both paths are made absolute first, without resolving symlinks.
+pub fn name_relative_to(base: &Path, path: &Path) -> Result<String, CreateError> {
+    let display = path.display().to_string();
+    let invalid = |reason| CreateError::InvalidName {
+        name: display.clone(),
+        reason,
+    };
+    let abs = |p: &Path| std::path::absolute(p).map_err(|e| crate::Error::io(&display, e));
+    let base = normalize(&abs(base)?);
+    let full = normalize(&abs(path)?);
+    let rel = full
+        .strip_prefix(&base)
+        .map_err(|_| invalid("not inside the base path"))?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                parts.push(part.to_str().ok_or_else(|| invalid("not valid UTF-8"))?)
+            }
+            _ => return Err(invalid("unsupported path component")),
+        }
+    }
+    let name = parts.join("/");
+    validate_name(&name)?;
+    Ok(name)
+}
+
+/// Removes `.` components and resolves `..` lexically.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Number of slices a file of `length` bytes occupies.
+pub fn slices_for(length: u64, slice_size: u64) -> u64 {
+    length.div_ceil(slice_size.max(1))
+}
+
+/// Picks the smallest slice size (a multiple of 4) for which the files need at most
+/// `target` slices in total.
+///
+/// This matched par2cmdline 2.0.0 for every case tested so far (`-b` 10, 100 and
+/// 2000 on the `basic` fixture), but it is not proven to match for all inputs.
+pub fn choose_slice_size(lengths: &[u64], target: u64) -> Result<u64, CreateError> {
+    let files = lengths.iter().filter(|&&l| l > 0).count();
+    if files == 0 {
+        return Err(CreateError::NoFiles);
+    }
+    let target = target.min(MAX_SLICES);
+    if target < files as u64 {
+        return Err(CreateError::SliceCountTooLow {
+            count: target,
+            files,
+        });
+    }
+    let total = |size: u64| -> u64 { lengths.iter().map(|&l| slices_for(l, size)).sum() };
+    // With a slice as large as the largest file, every file takes one slice.
+    let max_len = lengths.iter().copied().max().unwrap_or(0);
+    let (mut lo, mut hi) = (1u64, max_len.div_ceil(4).max(1));
+    // Binary search over multiples of 4: the slice count only falls as the size grows.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if total(mid * 4) <= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo * 4)
+}
+
+/// One file of a set being created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewFile {
+    /// Name in the set (`/`-separated, relative).
+    pub name: String,
+    /// The file's hashes, computed with the set's slice size.
+    pub hashes: FileHashes,
+}
+
+/// The critical packets of a new recovery set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSet {
+    /// The Recovery Set ID: MD5 of the Main packet body.
+    pub set_id: RecoverySetId,
+    /// The Main packet.
+    pub main: MainPacket,
+    /// File Description and IFSC packets, in Main order.
+    pub files: Vec<(FileDescPacket, IfscPacket)>,
+    /// The Creator packet.
+    pub creator: CreatorPacket,
+}
+
+impl IndexSet {
+    /// Builds the packets for `files`, all in the recovery set.
+    pub fn new(slice_size: u64, files: Vec<NewFile>, creator: &str) -> Result<Self, CreateError> {
+        if slice_size == 0 || !slice_size.is_multiple_of(4) {
+            return Err(CreateError::InvalidSliceSize(slice_size));
+        }
+        if files.is_empty() {
+            return Err(CreateError::NoFiles);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total_slices = 0u64;
+        let mut entries = Vec::with_capacity(files.len());
+        for file in files {
+            validate_name(&file.name)?;
+            if !seen.insert(file.name.clone()) {
+                return Err(CreateError::DuplicateName(file.name));
+            }
+            let h = file.hashes;
+            if h.length == 0 {
+                return Err(CreateError::EmptyFile(file.name));
+            }
+            if h.slices.len() as u64 != slices_for(h.length, slice_size) {
+                return Err(CreateError::SliceMismatch(file.name));
+            }
+            total_slices += h.slices.len() as u64;
+            let mut desc = FileDescPacket {
+                file_id: FileId::default(),
+                md5: h.md5,
+                md5_16k: h.md5_16k,
+                length: h.length,
+                name: file.name.into_bytes(),
+            };
+            desc.file_id = desc.compute_file_id();
+            let ifsc = IfscPacket {
+                file_id: desc.file_id,
+                checksums: h.slices,
+            };
+            entries.push((desc, ifsc));
+        }
+        if total_slices > MAX_SLICES {
+            return Err(CreateError::TooManySlices {
+                slices: total_slices,
+            });
+        }
+        // par2cmdline orders the files by file ID as a 128-bit little-endian number.
+        entries.sort_by(|a, b| a.0.file_id.cmp_numeric(&b.0.file_id));
+        let main = MainPacket {
+            slice_size,
+            recovery_file_ids: entries.iter().map(|(d, _)| d.file_id).collect(),
+            non_recovery_file_ids: Vec::new(),
+        };
+        Ok(Self {
+            set_id: RecoverySetId(md5(&main.to_body()).0),
+            main,
+            files: entries,
+            creator: CreatorPacket {
+                text: creator.as_bytes().to_vec(),
+            },
+        })
+    }
+
+    /// Total number of input slices.
+    pub fn slice_count(&self) -> u64 {
+        self.files
+            .iter()
+            .map(|(_, i)| i.checksums.len() as u64)
+            .sum()
+    }
+
+    /// The encoded packets, in par2cmdline's order: Main, every File Description,
+    /// every IFSC, then Creator.
+    pub fn packets(&self) -> Vec<Vec<u8>> {
+        let id = self.set_id;
+        let mut out = Vec::with_capacity(2 + 2 * self.files.len());
+        out.push(encode_packet(id, PacketType::Main, &self.main.to_body()));
+        for (desc, _) in &self.files {
+            out.push(encode_packet(id, PacketType::FileDesc, &desc.to_body()));
+        }
+        for (_, ifsc) in &self.files {
+            out.push(encode_packet(id, PacketType::Ifsc, &ifsc.to_body()));
+        }
+        out.push(encode_packet(
+            id,
+            PacketType::Creator,
+            &self.creator.to_body(),
+        ));
+        out
+    }
+
+    /// Writes the index file contents (the critical packets, no recovery data).
+    pub fn write_index<W: Write>(&self, mut out: W) -> io::Result<()> {
+        for packet in self.packets() {
+            out.write_all(&packet)?;
+        }
+        out.flush()
+    }
+}
+
+/// Options for [`create_index_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateOptions {
+    /// How the slice size is chosen.
+    pub slicing: Slicing,
+    /// Directory the stored names are relative to. Defaults to the output file's
+    /// directory.
+    pub base_path: Option<PathBuf>,
+    /// Creator text. Defaults to [`default_creator`].
+    pub creator: Option<String>,
+}
+
+/// How the slice size is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slicing {
+    /// A fixed slice size in bytes.
+    Size(u64),
+    /// The smallest slice size that keeps the slice count at or below this number.
+    Count(u64),
+}
+
+impl Default for CreateOptions {
+    fn default() -> Self {
+        Self {
+            slicing: Slicing::Count(DEFAULT_SLICE_COUNT),
+            base_path: None,
+            creator: None,
+        }
+    }
+}
+
+/// What [`create_index_file`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReport {
+    /// The packets that were written.
+    pub set: IndexSet,
+    /// Empty input files that were left out of the set.
+    pub skipped_empty: Vec<PathBuf>,
+}
+
+/// Hashes `inputs` and writes the index file `output` (no recovery slices).
+///
+/// Empty files are left out and listed in the report, as par2cmdline does. The
+/// output file must not exist yet. If writing fails, the partial file is removed.
+pub fn create_index_file(
+    output: &Path,
+    inputs: &[PathBuf],
+    options: &CreateOptions,
+) -> Result<CreateReport, CreateError> {
+    let io_err = |p: &Path, e| crate::Error::io(&p.display().to_string(), e);
+    let base = match &options.base_path {
+        Some(b) => b.clone(),
+        None => match output.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+    };
+
+    // Names and lengths first: the slice size depends on every length.
+    let mut planned = Vec::new();
+    let mut skipped_empty = Vec::new();
+    for path in inputs {
+        let meta = fs::metadata(path).map_err(|e| io_err(path, e))?;
+        if !meta.is_file() {
+            return Err(CreateError::InvalidName {
+                name: path.display().to_string(),
+                reason: "not a regular file",
+            });
+        }
+        let name = name_relative_to(&base, path)?;
+        if meta.len() == 0 {
+            skipped_empty.push(path.clone());
+        } else {
+            planned.push((path, name, meta.len()));
+        }
+    }
+    let lengths: Vec<u64> = planned.iter().map(|p| p.2).collect();
+    let slice_size = match options.slicing {
+        Slicing::Size(size) => size,
+        Slicing::Count(count) => choose_slice_size(&lengths, count)?,
+    };
+    if slice_size == 0 || !slice_size.is_multiple_of(4) {
+        return Err(CreateError::InvalidSliceSize(slice_size));
+    }
+    let total: u64 = lengths.iter().map(|&l| slices_for(l, slice_size)).sum();
+    if total > MAX_SLICES {
+        return Err(CreateError::TooManySlices { slices: total });
+    }
+
+    let mut files = Vec::with_capacity(planned.len());
+    for (path, name, _) in planned {
+        let file = File::open(path).map_err(|e| io_err(path, e))?;
+        let hashes = hash_reader(BufReader::new(file), slice_size).map_err(|e| io_err(path, e))?;
+        files.push(NewFile { name, hashes });
+    }
+    let creator = options.creator.clone().unwrap_or_else(default_creator);
+    let set = IndexSet::new(slice_size, files, &creator)?;
+
+    let file = match File::create_new(output) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(CreateError::OutputExists(output.to_path_buf()));
+        }
+        Err(e) => return Err(io_err(output, e).into()),
+    };
+    if let Err(e) = set.write_index(BufWriter::new(file)) {
+        // Best effort: do not leave a truncated index behind.
+        let _ = fs::remove_file(output);
+        return Err(io_err(output, e).into());
+    }
+    Ok(CreateReport { set, skipped_empty })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hashing::hash_reader;
+
+    fn new_file(name: &str, data: &[u8], slice: u64) -> NewFile {
+        NewFile {
+            name: name.to_owned(),
+            hashes: hash_reader(data, slice).unwrap(),
+        }
+    }
+
+    #[test]
+    fn names_are_validated() {
+        for ok in ["a", "dir/a.txt", "a b/c", "...", ".hidden"] {
+            assert!(validate_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", "/abs", "a//b", "a/./b", "../x", "a/..", "a\\b", "a\0b", "a/",
+        ] {
+            assert!(validate_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn relative_names() {
+        let base = Path::new("/data/set");
+        assert_eq!(
+            name_relative_to(base, Path::new("/data/set/sub/x.bin")).unwrap(),
+            "sub/x.bin"
+        );
+        assert_eq!(
+            name_relative_to(base, Path::new("/data/set/./a/../b.txt")).unwrap(),
+            "b.txt"
+        );
+        assert!(name_relative_to(base, Path::new("/data/other.txt")).is_err());
+        assert!(name_relative_to(base, Path::new("/data/set")).is_err());
+    }
+
+    #[test]
+    fn slice_size_choice() {
+        assert_eq!(choose_slice_size(&[100], 2000).unwrap(), 4);
+        assert_eq!(choose_slice_size(&[4000], 10).unwrap(), 400);
+        assert_eq!(choose_slice_size(&[4001], 10).unwrap(), 404);
+        // Each file needs at least one slice.
+        assert_eq!(choose_slice_size(&[10, 10, 10], 3).unwrap(), 12);
+        assert!(matches!(
+            choose_slice_size(&[10, 10, 10], 2),
+            Err(CreateError::SliceCountTooLow { .. })
+        ));
+        assert!(matches!(
+            choose_slice_size(&[0, 0], 10),
+            Err(CreateError::NoFiles)
+        ));
+        // The result always meets the target, and a size 4 bytes smaller does not.
+        let lengths = [50_000, 16_090, 14, 1, 123_457];
+        for target in [5, 6, 50, 999, 2000, 32768] {
+            let s = choose_slice_size(&lengths, target).unwrap();
+            let total = |s| lengths.iter().map(|&l| slices_for(l, s)).sum::<u64>();
+            assert!(total(s) <= target);
+            assert!(s == 4 || total(s - 4) > target, "target {target}");
+        }
+    }
+
+    #[test]
+    fn index_set_orders_files_and_derives_ids() {
+        let set = IndexSet::new(
+            8,
+            vec![
+                new_file("b.txt", b"hello world", 8),
+                new_file("a.txt", b"x", 8),
+            ],
+            "test",
+        )
+        .unwrap();
+        assert_eq!(set.files.len(), 2);
+        assert_eq!(set.slice_count(), 3);
+        let ids = &set.main.recovery_file_ids;
+        assert!(ids[0].cmp_numeric(&ids[1]).is_lt());
+        for ((desc, ifsc), id) in set.files.iter().zip(ids) {
+            assert_eq!(desc.file_id, *id);
+            assert_eq!(ifsc.file_id, *id);
+            assert_eq!(desc.compute_file_id(), *id);
+        }
+        assert_eq!(set.set_id.0, md5(&set.main.to_body()).0);
+        assert_eq!(set.packets().len(), 6);
+    }
+
+    #[test]
+    fn index_set_rejects_bad_input() {
+        let f = || new_file("a", b"data", 8);
+        let big = vec![1u8; 4 * 32769];
+        assert!(matches!(
+            IndexSet::new(6, vec![f()], "t"),
+            Err(CreateError::InvalidSliceSize(6))
+        ));
+        assert!(matches!(
+            IndexSet::new(8, vec![], "t"),
+            Err(CreateError::NoFiles)
+        ));
+        assert!(matches!(
+            IndexSet::new(8, vec![f(), f()], "t"),
+            Err(CreateError::DuplicateName(_))
+        ));
+        assert!(matches!(
+            IndexSet::new(8, vec![new_file("e", b"", 8)], "t"),
+            Err(CreateError::EmptyFile(_))
+        ));
+        assert!(matches!(
+            // 20 bytes hashed with 8-byte slices (3), declared as 16-byte slices (2).
+            IndexSet::new(16, vec![new_file("m", &[5; 20], 8)], "t"),
+            Err(CreateError::SliceMismatch(_))
+        ));
+        assert!(matches!(
+            IndexSet::new(4, vec![new_file("big", &big, 4)], "t"),
+            Err(CreateError::TooManySlices { slices: 32769 })
+        ));
+    }
+
+    #[test]
+    fn written_index_parses_back() {
+        let set = IndexSet::new(8, vec![new_file("a.txt", b"some data!", 8)], "me").unwrap();
+        let mut bytes = Vec::new();
+        set.write_index(&mut bytes).unwrap();
+        let mut loader = crate::SetLoader::new();
+        loader
+            .add_reader("mem", std::io::Cursor::new(bytes))
+            .unwrap();
+        let result = loader.finish();
+        assert!(result.issues.is_empty());
+        let parsed = result.primary_set().unwrap();
+        assert_eq!(parsed.id, set.set_id);
+        assert_eq!(parsed.main.as_ref(), Some(&set.main));
+        assert_eq!(parsed.creators[0].text, b"me");
+        assert_eq!(parsed.id_matches_main(), Some(true));
+    }
+}

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 md-5.workspace = true
+crc32fast.workspace = true
 thiserror.workspace = true
 
 [lints]
