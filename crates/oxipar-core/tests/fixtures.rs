@@ -181,3 +181,33 @@ fn file_ids_in_main_have_descriptions() {
         assert!(described.contains(&id));
     }
 }
+
+#[test]
+fn unicode_names_from_par2cmdline() {
+    let result = load_with_volumes(fixture("unicode/unicode.par2")).unwrap();
+    assert!(result.issues.is_empty(), "{:?}", result.issues);
+    let set = result.primary_set().unwrap();
+    let mut names: Vec<String> = set
+        .files
+        .values()
+        .map(|f| f.display_name().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["pasta/ação.txt", "plain.txt", "ünï 😀.bin"]);
+    // A Unicode Filename packet exists only for the non-ASCII names, and it agrees
+    // with the UTF-8 bytes stored in the File Description.
+    for entry in set.files.values() {
+        let desc = entry.description.as_ref().unwrap();
+        match &entry.unicode_name {
+            Some(u) => assert_eq!(u.name_lossy(), desc.name_lossy()),
+            None => assert!(desc.name.is_ascii()),
+        }
+    }
+    assert_eq!(
+        set.files
+            .values()
+            .filter(|f| f.unicode_name.is_some())
+            .count(),
+        2
+    );
+}

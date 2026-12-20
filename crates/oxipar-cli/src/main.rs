@@ -32,9 +32,10 @@ enum Command {
         /// Slice size in bytes (a multiple of 4).
         #[arg(short = 's', long = "slice-size", conflicts_with = "slice_count")]
         slice_size: Option<u64>,
-        /// Target number of input slices; the slice size is chosen to fit.
-        #[arg(short = 'b', long = "slice-count", default_value_t = oxipar_core::create::DEFAULT_SLICE_COUNT)]
-        slice_count: u64,
+        /// Target number of input slices; the slice size is chosen to fit. Without
+        /// -s or -b, the size is total/2000 rounded up to a multiple of 4.
+        #[arg(short = 'b', long = "slice-count")]
+        slice_count: Option<u64>,
         /// Redundancy, as a percentage of the input slices.
         #[arg(
             short = 'r',
@@ -90,7 +91,7 @@ fn main() -> ExitCode {
             let options = CreateOptions {
                 slicing: match slice_size {
                     Some(size) => Slicing::Size(size),
-                    None => Slicing::Count(slice_count),
+                    None => slice_count.map_or(Slicing::Auto, Slicing::Count),
                 },
                 redundancy: match recovery_count {
                     Some(count) => Redundancy::Count(count),
@@ -327,7 +328,9 @@ fn print_file(set: &RecoverySet, id: &oxipar_core::FileId, label: &str, slice_si
             };
             println!(
                 "  {}  {} bytes  md5 {}  [{label}, {slices}]",
-                d.name_lossy(),
+                entry
+                    .and_then(|e| e.display_name())
+                    .unwrap_or_else(|| d.name_lossy().into_owned()),
                 d.length,
                 d.md5
             );

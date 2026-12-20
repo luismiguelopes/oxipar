@@ -11,7 +11,7 @@ use md5::{Digest, Md5};
 
 use crate::body::{
     CreatorPacket, FileDescPacket, IfscPacket, MainPacket, MalformedPacket, RECV_SLIC_PREFIX_LEN,
-    parse_recv_slic_exponent,
+    UnicodeNamePacket, parse_recv_slic_exponent,
 };
 use crate::hash::RecoverySetId;
 use crate::packet::{HASHED_FROM, HEADER_LEN, HeaderError, MAGIC, PacketHeader, PacketType};
@@ -51,6 +51,8 @@ pub enum PacketBody {
     RecvSlic(RecoverySliceRef),
     /// A Creator packet.
     Creator(CreatorPacket),
+    /// A Unicode Filename packet.
+    UniFileN(UnicodeNamePacket),
     /// A packet of a type this crate does not interpret. It was skipped.
     Unknown([u8; 16]),
 }
@@ -239,7 +241,11 @@ impl<R: Read + Seek> PacketScanner<R> {
         // Decide whether the body is loaded or only streamed through the hash.
         let loads_body = matches!(
             header.packet_type,
-            PacketType::Main | PacketType::FileDesc | PacketType::Ifsc | PacketType::Creator
+            PacketType::Main
+                | PacketType::FileDesc
+                | PacketType::Ifsc
+                | PacketType::Creator
+                | PacketType::UniFileN
         );
         let body = if loads_body {
             if body_len > MAX_IN_MEMORY_BODY {
@@ -272,6 +278,7 @@ impl<R: Read + Seek> PacketScanner<R> {
             PacketType::FileDesc => FileDescPacket::parse(&body).map(PacketBody::FileDesc),
             PacketType::Ifsc => IfscPacket::parse(&body).map(PacketBody::Ifsc),
             PacketType::Creator => Ok(PacketBody::Creator(CreatorPacket::parse(&body))),
+            PacketType::UniFileN => UnicodeNamePacket::parse(&body).map(PacketBody::UniFileN),
             PacketType::RecvSlic => parse_recv_slic_exponent(&body).map(|exponent| {
                 PacketBody::RecvSlic(RecoverySliceRef {
                     exponent,

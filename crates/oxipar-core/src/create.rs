@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket};
+use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
 use crate::hash::{FileId, Md5Hash, RecoverySetId, md5};
 use crate::hashing::{FileHasher, FileHashes, MD5_16K_LEN};
 use crate::packet::{PacketType, encode_packet};
@@ -166,11 +166,23 @@ pub fn slices_for(length: u64, slice_size: u64) -> u64 {
     length.div_ceil(slice_size.max(1))
 }
 
-/// Picks the smallest slice size (a multiple of 4) for which the files need at most
-/// `target` slices in total.
+/// par2cmdline's slice size when neither `-s` nor `-b` is given: the total input
+/// size divided by [`DEFAULT_SLICE_COUNT`], rounded up to a multiple of 4.
 ///
-/// This matched par2cmdline 2.0.0 for every case tested so far (`-b` 10, 100 and
-/// 2000 on the `basic` fixture), but it is not proven to match for all inputs.
+/// The per-file rounding can push the slice count slightly past 2000, which
+/// par2cmdline accepts. Matched par2cmdline 2.0.0 on 150 random input sets.
+pub fn default_slice_size(lengths: &[u64]) -> Result<u64, CreateError> {
+    let total: u64 = lengths.iter().sum();
+    if total == 0 {
+        return Err(CreateError::NoFiles);
+    }
+    Ok(total.div_ceil(DEFAULT_SLICE_COUNT).div_ceil(4) * 4)
+}
+
+/// Picks the smallest slice size (a multiple of 4) for which the files need at most
+/// `target` slices in total. This is what par2cmdline does for an explicit `-b`.
+///
+/// Matched par2cmdline 2.0.0 on 270 random input sets.
 pub fn choose_slice_size(lengths: &[u64], target: u64) -> Result<u64, CreateError> {
     let files = lengths.iter().filter(|&&l| l > 0).count();
     if files == 0 {
@@ -217,12 +229,19 @@ pub struct IndexSet {
     pub main: MainPacket,
     /// File Description and IFSC packets, in Main order.
     pub files: Vec<(FileDescPacket, IfscPacket)>,
+    /// Unicode Filename packets for the files whose names are not pure ASCII, in
+    /// the order the files were given.
+    pub unicode_names: Vec<UnicodeNamePacket>,
     /// The Creator packet.
     pub creator: CreatorPacket,
 }
 
 impl IndexSet {
     /// Builds the packets for `files`, all in the recovery set.
+    ///
+    /// The order of `files` only affects the order of the Unicode Filename packets.
+    /// par2cmdline writes them in the order its file-hashing threads finish, which
+    /// matches the command-line order when it runs with `-T1`.
     pub fn new(slice_size: u64, files: Vec<NewFile>, creator: &str) -> Result<Self, CreateError> {
         if slice_size == 0 || !slice_size.is_multiple_of(4) {
             return Err(CreateError::InvalidSliceSize(slice_size));
@@ -233,6 +252,7 @@ impl IndexSet {
         let mut seen = std::collections::BTreeSet::new();
         let mut total_slices = 0u64;
         let mut entries = Vec::with_capacity(files.len());
+        let mut unicode_names = Vec::new();
         for file in files {
             validate_name(&file.name)?;
             if !seen.insert(file.name.clone()) {
@@ -254,6 +274,11 @@ impl IndexSet {
                 name: file.name.into_bytes(),
             };
             desc.file_id = desc.compute_file_id();
+            if let Ok(name) = std::str::from_utf8(&desc.name) {
+                if !name.is_ascii() {
+                    unicode_names.push(UnicodeNamePacket::new(desc.file_id, name));
+                }
+            }
             let ifsc = IfscPacket {
                 file_id: desc.file_id,
                 checksums: h.slices,
@@ -276,6 +301,7 @@ impl IndexSet {
             set_id: RecoverySetId(md5(&main.to_body()).0),
             main,
             files: entries,
+            unicode_names,
             creator: CreatorPacket {
                 text: creator.as_bytes().to_vec(),
             },
@@ -291,7 +317,7 @@ impl IndexSet {
     }
 
     /// The encoded packets, in par2cmdline's order: Main, every File Description,
-    /// every IFSC, then Creator.
+    /// every IFSC, every Unicode Filename, then Creator.
     pub fn packets(&self) -> Vec<Vec<u8>> {
         let id = self.set_id;
         let mut out = Vec::with_capacity(2 + 2 * self.files.len());
@@ -301,6 +327,9 @@ impl IndexSet {
         }
         for (_, ifsc) in &self.files {
             out.push(encode_packet(id, PacketType::Ifsc, &ifsc.to_body()));
+        }
+        for name in &self.unicode_names {
+            out.push(encode_packet(id, PacketType::UniFileN, &name.to_body()));
         }
         out.push(encode_packet(
             id,
@@ -338,6 +367,8 @@ pub struct CreateOptions {
 /// How the slice size is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slicing {
+    /// par2cmdline's default (no `-s` or `-b`): see [`default_slice_size`].
+    Auto,
     /// A fixed slice size in bytes.
     Size(u64),
     /// The smallest slice size that keeps the slice count at or below this number.
@@ -356,7 +387,7 @@ pub enum Redundancy {
 impl Default for CreateOptions {
     fn default() -> Self {
         Self {
-            slicing: Slicing::Count(DEFAULT_SLICE_COUNT),
+            slicing: Slicing::Auto,
             redundancy: Redundancy::Percent(5),
             scheme: VolumeScheme::Variable,
             base_path: None,
@@ -387,6 +418,8 @@ impl CreateReport {
 
 /// An input file, once its name, length and file ID are known.
 struct Planned<'a> {
+    /// Position on the command line.
+    order: usize,
     path: &'a Path,
     name: String,
     length: u64,
@@ -431,7 +464,7 @@ pub fn create_set(
     // 1. Names, lengths, and file IDs (which need only the first 16 KiB).
     let mut planned = Vec::new();
     let mut skipped_empty = Vec::new();
-    for path in inputs {
+    for (order, path) in inputs.iter().enumerate() {
         let meta = fs::metadata(path).map_err(|e| io_err(path, e))?;
         if !meta.is_file() {
             return Err(CreateError::InvalidName {
@@ -455,6 +488,7 @@ pub fn create_set(
             name: name.clone().into_bytes(),
         };
         planned.push(Planned {
+            order,
             path,
             name,
             length: meta.len(),
@@ -467,6 +501,7 @@ pub fn create_set(
     let lengths: Vec<u64> = planned.iter().map(|p| p.length).collect();
     let slice_size = match options.slicing {
         Slicing::Size(size) => size,
+        Slicing::Auto => default_slice_size(&lengths)?,
         Slicing::Count(count) => choose_slice_size(&lengths, count)?,
     };
     if slice_size == 0 || !slice_size.is_multiple_of(4) {
@@ -539,11 +574,17 @@ pub fn create_set(
         if hashes.length != p.length {
             return Err(CreateError::InputChanged(p.path.to_path_buf()));
         }
-        files.push(NewFile {
-            name: p.name.clone(),
-            hashes,
-        });
+        files.push((
+            p.order,
+            NewFile {
+                name: p.name.clone(),
+                hashes,
+            },
+        ));
     }
+    // Back to command-line order, which fixes the order of the Unicode names.
+    files.sort_by_key(|(order, _)| *order);
+    let files = files.into_iter().map(|(_, f)| f).collect();
     let creator = options.creator.clone().unwrap_or_else(default_creator);
     let set = IndexSet::new(slice_size, files, &creator)?;
     // The file IDs must not have changed between the two reads.
@@ -683,6 +724,19 @@ mod tests {
             assert!(total(s) <= target);
             assert!(s == 4 || total(s - 4) > target, "target {target}");
         }
+    }
+
+    #[test]
+    fn default_slice_size_matches_par2cmdline() {
+        // Observed with par2cmdline 2.0.0 (no -s/-b): 156 bytes, 2002 slices.
+        assert_eq!(
+            default_slice_size(&[4096, 23057, 221_921, 40596, 22300]).unwrap(),
+            156
+        );
+        assert_eq!(default_slice_size(&[1]).unwrap(), 4);
+        assert_eq!(default_slice_size(&[8000]).unwrap(), 4);
+        assert_eq!(default_slice_size(&[8001]).unwrap(), 8);
+        assert!(matches!(default_slice_size(&[]), Err(CreateError::NoFiles)));
     }
 
     #[test]

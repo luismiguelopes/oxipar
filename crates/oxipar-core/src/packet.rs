@@ -25,6 +25,8 @@ pub const TYPE_IFSC: [u8; 16] = *b"PAR 2.0\0IFSC\0\0\0\0";
 pub const TYPE_RECV_SLIC: [u8; 16] = *b"PAR 2.0\0RecvSlic";
 /// Raw 16-byte type of a Creator packet.
 pub const TYPE_CREATOR: [u8; 16] = *b"PAR 2.0\0Creator\0";
+/// Raw 16-byte type of a Unicode Filename packet (optional).
+pub const TYPE_UNI_FILE_N: [u8; 16] = *b"PAR 2.0\0UniFileN";
 
 /// The type of a packet, as stored at offset 48 of its header.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +41,8 @@ pub enum PacketType {
     RecvSlic,
     /// Creator packet.
     Creator,
+    /// Unicode Filename packet (optional in the spec).
+    UniFileN,
     /// Any other type: an optional or application-specific packet.
     Unknown([u8; 16]),
 }
@@ -52,6 +56,7 @@ impl PacketType {
             b"PAR 2.0\0IFSC\0\0\0\0" => Self::Ifsc,
             b"PAR 2.0\0RecvSlic" => Self::RecvSlic,
             b"PAR 2.0\0Creator\0" => Self::Creator,
+            b"PAR 2.0\0UniFileN" => Self::UniFileN,
             _ => Self::Unknown(bytes),
         }
     }
@@ -64,6 +69,7 @@ impl PacketType {
             Self::Ifsc => TYPE_IFSC,
             Self::RecvSlic => TYPE_RECV_SLIC,
             Self::Creator => TYPE_CREATOR,
+            Self::UniFileN => TYPE_UNI_FILE_N,
             Self::Unknown(bytes) => bytes,
         }
     }
@@ -77,6 +83,7 @@ impl fmt::Display for PacketType {
             Self::Ifsc => f.write_str("IFSC"),
             Self::RecvSlic => f.write_str("RecvSlic"),
             Self::Creator => f.write_str("Creator"),
+            Self::UniFileN => f.write_str("UniFileN"),
             Self::Unknown(bytes) => {
                 // Printable ASCII as-is, NUL as `\0`, anything else as `\xNN`.
                 f.write_str("Unknown(\"")?;
@@ -200,7 +207,8 @@ mod tests {
             PacketType::Ifsc,
             PacketType::RecvSlic,
             PacketType::Creator,
-            PacketType::Unknown(*b"PAR 2.0\0UniFileN"),
+            PacketType::UniFileN,
+            PacketType::Unknown(*b"PAR 2.0\0CommASCI"),
         ] {
             assert_eq!(PacketType::from_bytes(t.to_bytes()), t);
         }

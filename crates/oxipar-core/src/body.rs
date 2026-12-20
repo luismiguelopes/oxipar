@@ -263,6 +263,70 @@ impl CreatorPacket {
     }
 }
 
+/// The Unicode Filename packet: the name of a file as UTF-16LE.
+///
+/// It is optional in the spec. par2cmdline writes one for every file whose name is
+/// not pure ASCII, and readers should prefer it over the File Description name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnicodeNamePacket {
+    /// The file this name belongs to.
+    pub file_id: FileId,
+    /// The name as UTF-16 code units, without NUL padding.
+    pub name: Vec<u16>,
+}
+
+impl UnicodeNamePacket {
+    /// Builds the packet for `name`.
+    pub fn new(file_id: FileId, name: &str) -> Self {
+        Self {
+            file_id,
+            name: name.encode_utf16().collect(),
+        }
+    }
+
+    /// Parses a Unicode Filename packet body.
+    pub fn parse(body: &[u8]) -> Result<Self, MalformedPacket> {
+        let err = |reason: String| MalformedPacket::new(PacketType::UniFileN, reason);
+        if body.len() < 16 {
+            return Err(err(format!(
+                "body is {} bytes, need at least 16",
+                body.len()
+            )));
+        }
+        let text = &body[16..];
+        if !text.len().is_multiple_of(2) {
+            return Err(err("name has an odd number of bytes".to_owned()));
+        }
+        let mut name: Vec<u16> = text
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        while name.last() == Some(&0) {
+            name.pop();
+        }
+        Ok(Self {
+            file_id: FileId(array_at(body, 0)),
+            name,
+        })
+    }
+
+    /// Serialises the body: UTF-16LE, NUL-padded to a multiple of 4 bytes.
+    pub fn to_body(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 2 * self.name.len() + 2);
+        out.extend_from_slice(self.file_id.as_bytes());
+        for unit in &self.name {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// The name, with unpaired surrogates replaced.
+    pub fn name_lossy(&self) -> String {
+        String::from_utf16_lossy(&self.name)
+    }
+}
+
 /// Size of the fixed part of a Recovery Slice body (the exponent).
 pub const RECV_SLIC_PREFIX_LEN: u64 = 4;
 
@@ -391,6 +455,24 @@ mod tests {
         assert_eq!(c.text_lossy(), "oxipar 0.1");
         assert_eq!(c.to_body(), b"oxipar 0.1\0\0");
         assert_eq!(CreatorPacket::parse(&[0, 0, 0, 0]).text, b"");
+    }
+
+    #[test]
+    fn unicode_name_round_trip() {
+        // Same bytes as par2cmdline writes for "ünï.txt": 14 bytes + 2 of padding.
+        let p = UnicodeNamePacket::new(id(1), "ünï.txt");
+        let body = p.to_body();
+        assert_eq!(&body[16..18], &[0xFC, 0x00]);
+        assert_eq!(body.len(), 16 + 16);
+        let parsed = UnicodeNamePacket::parse(&body).unwrap();
+        assert_eq!(parsed, p);
+        assert_eq!(parsed.name_lossy(), "ünï.txt");
+        // Characters outside the BMP become surrogate pairs.
+        let emoji = UnicodeNamePacket::new(id(2), "a😀");
+        assert_eq!(emoji.name.len(), 3);
+        assert_eq!(UnicodeNamePacket::parse(&emoji.to_body()).unwrap(), emoji);
+        assert!(UnicodeNamePacket::parse(&body[..17]).is_err());
+        assert!(UnicodeNamePacket::parse(&body[..10]).is_err());
     }
 
     #[test]

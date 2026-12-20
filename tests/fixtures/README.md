@@ -35,6 +35,18 @@ cp ../basic/small.txt . && : > empty.dat
 par2 create -r50 -s1024 -n2 withempty.par2 small.txt empty.dat part.bin
 ```
 
+## `unicode/`
+
+Non-ASCII names (an accented name in a subdirectory and an emoji), which makes
+par2cmdline add Unicode Filename (`UniFileN`) packets. par2cmdline 2.0.0 hashes
+2 files in parallel by default, so the order of those packets changes from run to
+run. `-T1` makes it follow the command line:
+
+```sh
+cd tests/fixtures/unicode
+par2 create -T1 -s1024 -c3 unicode.par2 "ünï 😀.bin" plain.txt "pasta/ação.txt"
+```
+
 ## Regenerating the input data
 
 ```sh

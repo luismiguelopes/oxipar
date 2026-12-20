@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
-use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket};
+use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
 use crate::error::Error;
 use crate::hash::{FileId, RecoverySetId};
 use crate::packet::PacketType;
@@ -88,6 +88,19 @@ pub struct FileEntry {
     pub description: Option<FileDescPacket>,
     /// The slice checksums, if an IFSC packet was found.
     pub checksums: Option<IfscPacket>,
+    /// The Unicode name, if a Unicode Filename packet was found.
+    pub unicode_name: Option<UnicodeNamePacket>,
+}
+
+impl FileEntry {
+    /// The best available name: the Unicode name if present, else the ASCII one.
+    pub fn display_name(&self) -> Option<String> {
+        match (&self.unicode_name, &self.description) {
+            (Some(u), _) => Some(u.name_lossy()),
+            (None, Some(d)) => Some(d.name_lossy().into_owned()),
+            (None, None) => None,
+        }
+    }
 }
 
 /// All valid packets that share one Recovery Set ID.
@@ -184,6 +197,14 @@ impl RecoverySet {
                     None => entry.checksums = Some(ifsc),
                     Some(existing) if *existing == ifsc => self.duplicate_packets += 1,
                     Some(_) => issue(PacketType::Ifsc, IssueKind::Conflict),
+                }
+            }
+            PacketBody::UniFileN(name) => {
+                let entry = self.files.entry(name.file_id).or_default();
+                match &entry.unicode_name {
+                    None => entry.unicode_name = Some(name),
+                    Some(existing) if *existing == name => self.duplicate_packets += 1,
+                    Some(_) => issue(PacketType::UniFileN, IssueKind::Conflict),
                 }
             }
             PacketBody::RecvSlic(slice) => {

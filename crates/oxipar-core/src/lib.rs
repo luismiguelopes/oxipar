@@ -44,6 +44,7 @@ mod volume;
 
 pub use body::{
     CreatorPacket, FileDescPacket, IfscPacket, MainPacket, MalformedPacket, SliceChecksum,
+    UnicodeNamePacket,
 };
 pub use create::{
     CreateError, CreateOptions, CreateReport, IndexSet, NewFile, Redundancy, Slicing, create_set,

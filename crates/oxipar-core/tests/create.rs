@@ -253,3 +253,19 @@ fn existing_volume_blocks_creation_and_nothing_is_written() {
     assert!(!tmp.path().join("s.par2").exists());
     assert!(!tmp.path().join("s.vol0+1.par2").exists());
 }
+
+#[test]
+fn unicode_names_match_par2cmdline() {
+    // par2 create -T1 -s1024 -c3, non-ASCII names in a subdirectory and an emoji.
+    // With -T1 par2cmdline writes the Unicode Filename packets in command-line order.
+    assert_set_matches(
+        "unicode",
+        "unicode",
+        &["ünï 😀.bin", "plain.txt", "pasta/ação.txt"],
+        CreateOptions {
+            slicing: Slicing::Size(1024),
+            redundancy: Redundancy::Count(3),
+            ..CreateOptions::default()
+        },
+    );
+}

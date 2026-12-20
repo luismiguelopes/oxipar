@@ -10,17 +10,18 @@ oxipar aims to fill.
 
 ## Status
 
-**Phase 3 of 5: full set creation.** `oxipar create` writes the index `.par2` and
-the recovery volumes. par2cmdline can verify **and repair** with them. The encoder is
-the simple, single-threaded reference version. SIMD and multi-threading come in
-Phase 5.
+**Phase 4 of 5: cross-validated against par2cmdline.** `oxipar create` writes the
+index `.par2` and the recovery volumes. par2cmdline verifies and repairs with them,
+and for the same input and options the files are byte-identical to par2cmdline's
+(except for the Creator packet). The encoder is the simple, single-threaded reference
+version. SIMD and multi-threading come in Phase 5.
 
 | Phase | Scope | State |
 |------:|-------|-------|
 | 1 | Workspace, packet parser, `oxipar inspect` | done |
 | 2 | MD5/CRC32 hashing, Main/FileDesc/IFSC/Creator generation | done |
 | 3 | GF(2^16) arithmetic and recovery slice generation | done |
-| 4 | Cross-validation against par2cmdline | planned |
+| 4 | Cross-validation against par2cmdline | done |
 | 5 | SIMD, multi-threading, benchmarks | planned |
 
 ## Layout
@@ -50,6 +51,13 @@ options, every file oxipar writes is byte-identical to the one par2cmdline write
 recovery data included, except for the Creator packet. Empty files are skipped with
 a warning, as par2cmdline does.
 
+Known differences from par2cmdline:
+
+- `-r 0` is accepted and writes only the index file. par2cmdline rejects it, but
+  accepts the equivalent `-c 0`.
+- Unicode Filename packets are always written in command-line order. par2cmdline's
+  order varies from run to run unless it runs with `-T1`.
+
 `inspect` loads the given file and its recovery volumes (`name.volXX+YY.par2`).
 It prints the recovery set ID, the slice size, the files (name, size, MD5), the
 recovery slices, the creator, and any damaged packets it found.
@@ -61,6 +69,9 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo +nightly fuzz run parse_packets   # optional, needs cargo-fuzz
+
+# Slow differential test against par2cmdline (random files and options)
+OXIPAR_CROSSVAL_CASES=500 cargo test --release -p oxipar-cli --test crossval -- --ignored
 ```
 
 ## License

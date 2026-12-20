@@ -165,6 +165,28 @@ were derived by comparing the output of par2cmdline for many option combinations
   packet comes last, once.
 - Exponents start at 0 and are consecutive across files.
 
+## Slice size selection (observed, par2cmdline 2.0.0)
+
+- **Explicit `-b N`:** the smallest multiple of 4 for which the per-file slice
+  counts add up to at most N.
+- **No `-s` and no `-b`:** a *different* rule. The slice size is
+  `ceil(total_size / 2000)` rounded up to a multiple of 4. Per-file rounding can then
+  exceed 2000 slices (5 files, 311 970 bytes: 156-byte slices, 2002 slices), which
+  par2cmdline accepts. An explicit `-b2000` on the same input gives 160 bytes.
+- Both rules matched par2cmdline on hundreds of random input sets (Phase 4).
+
+## Unicode Filename packets (observed, par2cmdline 2.0.0)
+
+- par2cmdline writes a `UniFileN` packet for every file whose name is not pure
+  ASCII. The body is the File ID followed by the name in UTF-16LE (surrogate pairs
+  above the BMP), NUL-padded to 4 bytes. The FileDesc packet still holds the UTF-8
+  bytes.
+- They are critical packets: written after the IFSC packets in the index file, and
+  part of the cycled copies in the volumes (Main, FileDesc…, IFSC…, UniFileN…).
+- **Their order is not deterministic.** par2cmdline hashes 2 files in parallel by
+  default and writes the UniFileN packets as the files finish. With `-T1` they follow
+  the command-line order, which is what oxipar always does.
+
 ## Observed par2cmdline 2.0.0 behaviour
 
 - The Main packet comes first in every volume. In `.vol` files the RecvSlic packets come

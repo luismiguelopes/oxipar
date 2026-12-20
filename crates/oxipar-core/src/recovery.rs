@@ -115,8 +115,11 @@ pub fn plan_volumes(total: u32, scheme: VolumeScheme) -> Result<Vec<VolumePlan>,
     let sizes = match scheme {
         VolumeScheme::Variable => variable_sizes(),
         VolumeScheme::Uniform(files) => {
+            // An explicit file count needs at least that many slices (par2cmdline
+            // rejects `-c 0 -n 1` too), while `-u` alone with no slices is fine.
+            let explicit = files.is_some();
             let files = files.unwrap_or(variable_sizes().len() as u32);
-            if total == 0 {
+            if total == 0 && !explicit {
                 Vec::new()
             } else if files == 0 || files > total {
                 return Err(PlanError::BadFileCount {
@@ -241,6 +244,12 @@ mod tests {
         assert_eq!(sizes(5, VolumeScheme::Uniform(None)), [2, 2, 1]);
         assert!(plan_volumes(3, VolumeScheme::Uniform(Some(4))).is_err());
         assert!(plan_volumes(3, VolumeScheme::Uniform(Some(0))).is_err());
+        assert!(plan_volumes(0, VolumeScheme::Uniform(Some(1))).is_err());
+        assert!(
+            plan_volumes(0, VolumeScheme::Uniform(None))
+                .unwrap()
+                .is_empty()
+        );
         assert!(plan_volumes(70_000, VolumeScheme::Variable).is_err());
     }
 
