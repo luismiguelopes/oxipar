@@ -16,6 +16,13 @@ cd tests/fixtures/basic
 par2 create -r10 -s4096 -n2 basic.par2 random.bin sub/notes.txt small.txt
 ```
 
+Also in `basic/`, the same inputs with 12 recovery slices in par2cmdline's default
+(variable) layout: 1 + 2 + 4 + 5 slices, with the critical packets interleaved:
+
+```sh
+par2 create -s4096 -c12 c12.par2 random.bin sub/notes.txt small.txt
+```
+
 ## `withempty/`
 
 An empty file next to two small ones, 1024-byte slices, 50% redundancy. par2cmdline

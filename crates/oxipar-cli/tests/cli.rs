@@ -15,12 +15,12 @@ struct TempDir(PathBuf);
 impl TempDir {
     /// A temp dir holding a copy of the `basic` fixture's input files.
     fn with_basic_inputs(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        // Unique per process and per call: tests run in parallel, and the clock
+        // alone is too coarse to tell them apart.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("oxipar-cli-{tag}-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("oxipar-cli-{tag}-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         for f in ["random.bin", "small.txt", "sub/notes.txt"] {
             std::fs::copy(fixtures().join("basic").join(f), dir.join(f)).unwrap();
@@ -145,4 +145,54 @@ fn par2cmdline_verifies_our_index_and_detects_damage() {
     std::fs::write(&target, data).unwrap();
     let bad = verify(tmp.path());
     assert!(!bad.status.success(), "{}", stdout(&bad));
+}
+
+#[test]
+fn par2cmdline_repairs_damage_using_our_recovery_files() {
+    if !par2_available() {
+        eprintln!("skipped: par2cmdline not installed");
+        return;
+    }
+    let tmp = TempDir::with_basic_inputs("par2repair");
+    let originals: Vec<(String, Vec<u8>)> = ["random.bin", "sub/notes.txt", "small.txt"]
+        .iter()
+        .map(|f| (f.to_string(), std::fs::read(tmp.path().join(f)).unwrap()))
+        .collect();
+    let out = oxipar(
+        tmp.path(),
+        &[
+            "create",
+            "-s",
+            "1024",
+            "-r",
+            "30",
+            "set.par2",
+            "random.bin",
+            "sub/notes.txt",
+            "small.txt",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    // Delete one file and corrupt two slices of another.
+    std::fs::remove_file(tmp.path().join("small.txt")).unwrap();
+    let target = tmp.path().join("random.bin");
+    let mut data = std::fs::read(&target).unwrap();
+    data[100] ^= 0xFF;
+    data[20_000] ^= 0x01;
+    std::fs::write(&target, data).unwrap();
+
+    let repair = Command::new("par2")
+        .current_dir(tmp.path())
+        .args(["repair", "-q", "set.par2"])
+        .output()
+        .unwrap();
+    assert!(repair.status.success(), "{}", stdout(&repair));
+    for (name, original) in originals {
+        assert_eq!(
+            std::fs::read(tmp.path().join(&name)).unwrap(),
+            original,
+            "{name}"
+        );
+    }
 }

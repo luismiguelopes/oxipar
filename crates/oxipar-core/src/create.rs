@@ -1,18 +1,23 @@
-//! Creation of the critical packets (Main, File Description, IFSC, Creator) and of
-//! the index `.par2` file.
+//! Creation of a recovery set: the critical packets (Main, File Description, IFSC,
+//! Creator), the index `.par2` file and the recovery volumes.
 //!
 //! The packet layout and order follow par2cmdline. For the same input files and slice
 //! size, the Main, File Description and IFSC packets are byte-identical to the ones
 //! par2cmdline writes.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket};
-use crate::hash::{FileId, RecoverySetId, md5};
-use crate::hashing::{FileHashes, hash_reader};
+use crate::hash::{FileId, Md5Hash, RecoverySetId, md5};
+use crate::hashing::{FileHasher, FileHashes, MD5_16K_LEN};
 use crate::packet::{PacketType, encode_packet};
+use crate::recovery::{
+    PlanError, RecoveryEncoder, VolumePlan, VolumeScheme, plan_volumes, slices_for_percent,
+    volume_file_names, write_volume,
+};
+use crate::volume::split_par2_name;
 
 /// Maximum number of input slices in a recovery set (16-bit Reed-Solomon, as
 /// restricted by the spec's choice of constants).
@@ -64,9 +69,15 @@ pub enum CreateError {
     /// and par2cmdline leaves them out of the set, so they must be filtered first.
     #[error("{0:?} is empty; empty files cannot be part of a recovery set")]
     EmptyFile(String),
-    /// The output file already exists.
+    /// An output file already exists.
     #[error("{0} already exists")]
     OutputExists(PathBuf),
+    /// An input file changed while it was being read.
+    #[error("{0} changed while it was being read")]
+    InputChanged(PathBuf),
+    /// The recovery slices cannot be laid out as requested.
+    #[error(transparent)]
+    Plan(#[from] PlanError),
     /// An I/O error.
     #[error(transparent)]
     Io(#[from] crate::Error),
@@ -308,11 +319,15 @@ impl IndexSet {
     }
 }
 
-/// Options for [`create_index_file`].
+/// Options for [`create_set`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateOptions {
     /// How the slice size is chosen.
     pub slicing: Slicing,
+    /// How many recovery slices to create.
+    pub redundancy: Redundancy,
+    /// How recovery slices are spread over volume files.
+    pub scheme: VolumeScheme,
     /// Directory the stored names are relative to. Defaults to the output file's
     /// directory.
     pub base_path: Option<PathBuf>,
@@ -329,30 +344,77 @@ pub enum Slicing {
     Count(u64),
 }
 
+/// How many recovery slices to create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redundancy {
+    /// A percentage of the number of input slices (rounded like par2cmdline).
+    Percent(u32),
+    /// An exact number of recovery slices. Zero writes only the index file.
+    Count(u32),
+}
+
 impl Default for CreateOptions {
     fn default() -> Self {
         Self {
             slicing: Slicing::Count(DEFAULT_SLICE_COUNT),
+            redundancy: Redundancy::Percent(5),
+            scheme: VolumeScheme::Variable,
             base_path: None,
             creator: None,
         }
     }
 }
 
-/// What [`create_index_file`] did.
+/// What [`create_set`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateReport {
-    /// The packets that were written.
+    /// The critical packets that were written.
     pub set: IndexSet,
+    /// The index file.
+    pub index_path: PathBuf,
+    /// The recovery volumes, with their exponent ranges.
+    pub volumes: Vec<(PathBuf, VolumePlan)>,
     /// Empty input files that were left out of the set.
     pub skipped_empty: Vec<PathBuf>,
 }
 
-/// Hashes `inputs` and writes the index file `output` (no recovery slices).
+impl CreateReport {
+    /// Total number of recovery slices written.
+    pub fn recovery_slices(&self) -> u32 {
+        self.volumes.iter().map(|(_, p)| p.count).sum()
+    }
+}
+
+/// An input file, once its name, length and file ID are known.
+struct Planned<'a> {
+    path: &'a Path,
+    name: String,
+    length: u64,
+    file_id: FileId,
+}
+
+/// Reads up to `buf.len()` bytes, stopping early only at end of file.
+fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Creates a recovery set: the index file `output` and its recovery volumes
+/// (`base.volXX+YY.par2`, next to `output`).
 ///
-/// Empty files are left out and listed in the report, as par2cmdline does. The
-/// output file must not exist yet. If writing fails, the partial file is removed.
-pub fn create_index_file(
+/// Each input file is read once in full (plus its first 16 KiB beforehand, to
+/// order the files). Empty files are left out and listed in the report, as
+/// par2cmdline does. No output file may exist yet; if anything fails, the files
+/// written so far are removed.
+pub fn create_set(
     output: &Path,
     inputs: &[PathBuf],
     options: &CreateOptions,
@@ -366,7 +428,7 @@ pub fn create_index_file(
         },
     };
 
-    // Names and lengths first: the slice size depends on every length.
+    // 1. Names, lengths, and file IDs (which need only the first 16 KiB).
     let mut planned = Vec::new();
     let mut skipped_empty = Vec::new();
     for path in inputs {
@@ -380,11 +442,29 @@ pub fn create_index_file(
         let name = name_relative_to(&base, path)?;
         if meta.len() == 0 {
             skipped_empty.push(path.clone());
-        } else {
-            planned.push((path, name, meta.len()));
+            continue;
         }
+        let mut head = vec![0u8; MD5_16K_LEN as usize];
+        let mut file = File::open(path).map_err(|e| io_err(path, e))?;
+        let n = read_full(&mut file, &mut head).map_err(|e| io_err(path, e))?;
+        let desc = FileDescPacket {
+            file_id: FileId::default(),
+            md5: Md5Hash::default(),
+            md5_16k: md5(&head[..n]),
+            length: meta.len(),
+            name: name.clone().into_bytes(),
+        };
+        planned.push(Planned {
+            path,
+            name,
+            length: meta.len(),
+            file_id: desc.compute_file_id(),
+        });
     }
-    let lengths: Vec<u64> = planned.iter().map(|p| p.2).collect();
+    planned.sort_by(|a, b| a.file_id.cmp_numeric(&b.file_id));
+
+    // 2. Slice size and recovery layout.
+    let lengths: Vec<u64> = planned.iter().map(|p| p.length).collect();
     let slice_size = match options.slicing {
         Slicing::Size(size) => size,
         Slicing::Count(count) => choose_slice_size(&lengths, count)?,
@@ -392,33 +472,153 @@ pub fn create_index_file(
     if slice_size == 0 || !slice_size.is_multiple_of(4) {
         return Err(CreateError::InvalidSliceSize(slice_size));
     }
-    let total: u64 = lengths.iter().map(|&l| slices_for(l, slice_size)).sum();
-    if total > MAX_SLICES {
-        return Err(CreateError::TooManySlices { slices: total });
+    let input_slices: u64 = lengths.iter().map(|&l| slices_for(l, slice_size)).sum();
+    if input_slices > MAX_SLICES {
+        return Err(CreateError::TooManySlices {
+            slices: input_slices,
+        });
     }
+    let recovery_count = match options.redundancy {
+        Redundancy::Percent(p) => slices_for_percent(input_slices, p),
+        Redundancy::Count(c) => u64::from(c),
+    };
+    let recovery_count =
+        u32::try_from(recovery_count).map_err(|_| PlanError::TooManySlices(u32::MAX))?;
+    let plans = plan_volumes(recovery_count, options.scheme)?;
+    let stem = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| split_par2_name(n).map(|(b, _)| b.to_owned()))
+        .ok_or_else(|| CreateError::InvalidName {
+            name: output.display().to_string(),
+            reason: "output name must end in .par2",
+        })?;
+    let dir = output.parent().unwrap_or(Path::new(""));
+    let volume_paths: Vec<PathBuf> = volume_file_names(&stem, &plans)
+        .into_iter()
+        .map(|n| dir.join(n))
+        .collect();
+    for path in std::iter::once(output).chain(volume_paths.iter().map(PathBuf::as_path)) {
+        if path.exists() {
+            return Err(CreateError::OutputExists(path.to_path_buf()));
+        }
+    }
+    let slice_len =
+        usize::try_from(slice_size).map_err(|_| CreateError::InvalidSliceSize(slice_size))?;
 
+    // 3. One pass over every file, in Main order: hashes and recovery data.
+    let mut encoder = (recovery_count > 0).then(|| {
+        RecoveryEncoder::new(
+            slice_len,
+            input_slices as usize,
+            (0..recovery_count).collect(),
+        )
+    });
     let mut files = Vec::with_capacity(planned.len());
-    for (path, name, _) in planned {
-        let file = File::open(path).map_err(|e| io_err(path, e))?;
-        let hashes = hash_reader(BufReader::new(file), slice_size).map_err(|e| io_err(path, e))?;
-        files.push(NewFile { name, hashes });
+    let mut next_slice = 0usize;
+    let mut buf = vec![0u8; slice_len];
+    for p in &planned {
+        let file = File::open(p.path).map_err(|e| io_err(p.path, e))?;
+        let mut reader = BufReader::with_capacity(slice_len.clamp(64 * 1024, 4 << 20), file);
+        let mut hasher = FileHasher::new(slice_size);
+        loop {
+            let n = read_full(&mut reader, &mut buf).map_err(|e| io_err(p.path, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            if let Some(enc) = encoder.as_mut() {
+                enc.add_input_slice(next_slice, &buf[..n]);
+            }
+            next_slice += 1;
+            if n < slice_len {
+                break;
+            }
+        }
+        let hashes = hasher.finish();
+        if hashes.length != p.length {
+            return Err(CreateError::InputChanged(p.path.to_path_buf()));
+        }
+        files.push(NewFile {
+            name: p.name.clone(),
+            hashes,
+        });
     }
     let creator = options.creator.clone().unwrap_or_else(default_creator);
     let set = IndexSet::new(slice_size, files, &creator)?;
+    // The file IDs must not have changed between the two reads.
+    if !set
+        .main
+        .recovery_file_ids
+        .iter()
+        .eq(planned.iter().map(|p| &p.file_id))
+    {
+        let path = planned
+            .first()
+            .map_or_else(PathBuf::new, |p| p.path.to_path_buf());
+        return Err(CreateError::InputChanged(path));
+    }
+    let recovery = encoder.map(RecoveryEncoder::finish).unwrap_or_default();
 
-    let file = match File::create_new(output) {
+    // 4. Write everything, removing partial output on failure.
+    let mut written: Vec<PathBuf> = Vec::new();
+    let result = write_outputs(&set, output, &volume_paths, &plans, &recovery, &mut written);
+    if let Err(e) = result {
+        for path in &written {
+            let _ = fs::remove_file(path);
+        }
+        return Err(e);
+    }
+    Ok(CreateReport {
+        set,
+        index_path: output.to_path_buf(),
+        volumes: volume_paths.into_iter().zip(plans).collect(),
+        skipped_empty,
+    })
+}
+
+/// Writes the index file and every volume, recording each file created.
+fn write_outputs(
+    set: &IndexSet,
+    output: &Path,
+    volume_paths: &[PathBuf],
+    plans: &[VolumePlan],
+    recovery: &[(u32, Vec<u8>)],
+    written: &mut Vec<PathBuf>,
+) -> Result<(), CreateError> {
+    write_new_file(output, written, |w| set.write_index(w))?;
+    for (path, plan) in volume_paths.iter().zip(plans) {
+        let range = plan.first as usize..(plan.first + plan.count) as usize;
+        let slices: Vec<(u32, &[u8])> = recovery
+            .get(range)
+            .unwrap_or_default()
+            .iter()
+            .map(|(e, data)| (*e, data.as_slice()))
+            .collect();
+        write_new_file(path, written, |w| write_volume(w, set, &slices))?;
+    }
+    Ok(())
+}
+
+/// Creates `path` (which must not exist), records it in `written`, and fills it.
+fn write_new_file(
+    path: &Path,
+    written: &mut Vec<PathBuf>,
+    fill: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> Result<(), CreateError> {
+    let io_err = |e| crate::Error::io(&path.display().to_string(), e);
+    let file = match File::create_new(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(CreateError::OutputExists(output.to_path_buf()));
+            return Err(CreateError::OutputExists(path.to_path_buf()));
         }
-        Err(e) => return Err(io_err(output, e).into()),
+        Err(e) => return Err(io_err(e).into()),
     };
-    if let Err(e) = set.write_index(BufWriter::new(file)) {
-        // Best effort: do not leave a truncated index behind.
-        let _ = fs::remove_file(output);
-        return Err(io_err(output, e).into());
-    }
-    Ok(CreateReport { set, skipped_empty })
+    written.push(path.to_path_buf());
+    let mut writer = BufWriter::new(file);
+    fill(&mut writer).map_err(io_err)?;
+    writer.flush().map_err(io_err)?;
+    Ok(())
 }
 
 #[cfg(test)]

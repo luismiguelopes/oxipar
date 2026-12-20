@@ -141,6 +141,30 @@ Type strings that do not begin with `PAR ` belong to applications.
   (`basic.vol0+1.par2`).
 - The index file is `name.par2` and holds no recovery slices.
 
+## Recovery volume layout (observed, par2cmdline 2.0.0)
+
+The spec says nothing about how recovery slices are spread over files. These rules
+were derived by comparing the output of par2cmdline for many option combinations
+(76 volume files, see the Phase 3 notes). oxipar reproduces them byte for byte.
+
+- **Count from `-r P`:** `round(input_slices * P / 100)`, i.e.
+  `(input_slices * P + 50) / 100`, and at least 1 when `P > 0`.
+- **Default (variable) scheme:** the files hold 1, 2, 4, 8, … slices, and the last
+  file takes whatever is left (12 → 1, 2, 4, 5).
+- **`-u` or `-n N`:** uniform. `total / N` slices per file, and the first
+  `total % N` files take one more. Without `-n`, N is the file count the variable
+  scheme would produce.
+- **Names:** `base.vol{first}+{count}.par2`. `first` is zero-padded to the number of
+  digits of the total slice count, and `count` to the digits of the largest count
+  (`vol000+01` … `vol063+37` for 100 slices).
+- **Packets in a volume with `k` recovery slices:** `floor(log2 k) + 1` copies of the
+  critical packets (Main, every FileDesc, every IFSC, cycled in that order),
+  interleaved after the recovery packets. Recovery packet `j` is followed by
+  critical packets `floor(j*T/k)` to `floor((j+1)*T/k) - 1` of the cycled sequence,
+  where `T` is the total number of copies times the packets per copy. The Creator
+  packet comes last, once.
+- Exponents start at 0 and are consecutive across files.
+
 ## Observed par2cmdline 2.0.0 behaviour
 
 - The Main packet comes first in every volume. In `.vol` files the RecvSlic packets come

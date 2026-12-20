@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use oxipar_core::{
-    CreateOptions, IssueKind, LoadResult, PacketDefect, RecoverySet, Slicing, create_index_file,
-    discover_volumes, load_files,
+    CreateOptions, IssueKind, LoadResult, PacketDefect, RecoverySet, Redundancy, Slicing,
+    VolumeScheme, create_set, discover_volumes, load_files,
 };
 
 #[derive(Debug, Parser)]
@@ -24,7 +24,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Create the index .par2 file of a new set (no recovery data yet).
+    /// Create a PAR2 set: the index .par2 file and its recovery volumes.
     ///
     /// Stored names are relative to the base path, which defaults to the output
     /// file's directory. Empty files are skipped, as par2cmdline does.
@@ -35,6 +35,23 @@ enum Command {
         /// Target number of input slices; the slice size is chosen to fit.
         #[arg(short = 'b', long = "slice-count", default_value_t = oxipar_core::create::DEFAULT_SLICE_COUNT)]
         slice_count: u64,
+        /// Redundancy, as a percentage of the input slices.
+        #[arg(
+            short = 'r',
+            long,
+            default_value_t = 5,
+            conflicts_with = "recovery_count"
+        )]
+        redundancy: u32,
+        /// Exact number of recovery slices (0 writes only the index file).
+        #[arg(short = 'c', long = "recovery-count")]
+        recovery_count: Option<u32>,
+        /// Number of recovery files; implies equal-sized files.
+        #[arg(short = 'n', long = "recovery-files")]
+        recovery_files: Option<u32>,
+        /// Make the recovery files (nearly) equal in size instead of doubling.
+        #[arg(short = 'u', long)]
+        uniform: bool,
         /// Directory the stored file names are relative to.
         #[arg(short = 'B', long = "base-path")]
         base_path: Option<PathBuf>,
@@ -62,15 +79,32 @@ fn main() -> ExitCode {
         Command::Create {
             slice_size,
             slice_count,
+            redundancy,
+            recovery_count,
+            recovery_files,
+            uniform,
             base_path,
             output,
             files,
         } => {
-            let slicing = match slice_size {
-                Some(size) => Slicing::Size(size),
-                None => Slicing::Count(slice_count),
+            let options = CreateOptions {
+                slicing: match slice_size {
+                    Some(size) => Slicing::Size(size),
+                    None => Slicing::Count(slice_count),
+                },
+                redundancy: match recovery_count {
+                    Some(count) => Redundancy::Count(count),
+                    None => Redundancy::Percent(redundancy),
+                },
+                scheme: if uniform || recovery_files.is_some() {
+                    VolumeScheme::Uniform(recovery_files)
+                } else {
+                    VolumeScheme::Variable
+                },
+                base_path,
+                creator: None,
             };
-            create(output, files, slicing, base_path)
+            create(output, &files, &options)
         }
         Command::Inspect {
             file,
@@ -80,12 +114,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn create(
-    mut output: PathBuf,
-    files: Vec<PathBuf>,
-    slicing: Slicing,
-    base_path: Option<PathBuf>,
-) -> ExitCode {
+fn create(mut output: PathBuf, files: &[PathBuf], options: &CreateOptions) -> ExitCode {
     let has_ext = output
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
@@ -94,18 +123,12 @@ fn create(
         name.push(".par2");
         output = PathBuf::from(name);
     }
-    let options = CreateOptions {
-        slicing,
-        base_path,
-        creator: None,
-    };
-    match create_index_file(&output, &files, &options) {
+    match create_set(&output, files, options) {
         Ok(report) => {
             for path in &report.skipped_empty {
                 eprintln!("warning: skipping empty file {}", path.display());
             }
             let set = &report.set;
-            println!("Created {}", output.display());
             println!("Recovery set ID: {}", set.set_id);
             println!("Slice size:      {} bytes", set.main.slice_size);
             println!(
@@ -113,7 +136,12 @@ fn create(
                 set.files.len(),
                 set.slice_count()
             );
-            println!("Recovery slices: 0 (not implemented yet)");
+            println!("Recovery slices: {}", report.recovery_slices());
+            println!("Created:");
+            println!("  {}", report.index_path.display());
+            for (path, _) in &report.volumes {
+                println!("  {}", path.display());
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

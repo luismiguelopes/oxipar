@@ -10,15 +10,16 @@ oxipar aims to fill.
 
 ## Status
 
-**Phase 2 of 5: index file creation.** `oxipar create` writes the index `.par2`
-(file descriptions and slice checksums). That is enough for par2cmdline to *verify*
-the files, but recovery data, and therefore repair, comes in Phase 3.
+**Phase 3 of 5: full set creation.** `oxipar create` writes the index `.par2` and
+the recovery volumes. par2cmdline can verify **and repair** with them. The encoder is
+the simple, single-threaded reference version. SIMD and multi-threading come in
+Phase 5.
 
 | Phase | Scope | State |
 |------:|-------|-------|
 | 1 | Workspace, packet parser, `oxipar inspect` | done |
 | 2 | MD5/CRC32 hashing, Main/FileDesc/IFSC/Creator generation | done |
-| 3 | GF(2^16) arithmetic and recovery slice generation | planned |
+| 3 | GF(2^16) arithmetic and recovery slice generation | done |
 | 4 | Cross-validation against par2cmdline | planned |
 | 5 | SIMD, multi-threading, benchmarks | planned |
 
@@ -33,17 +34,21 @@ the files, but recovery data, and therefore repair, comes in Phase 3.
 ## Usage
 
 ```sh
-# Create the index file (names are stored relative to the .par2 file's directory)
-oxipar create -s 4096 archive.par2 file1.bin dir/file2.txt
-oxipar create -b 2000 archive.par2 file1.bin   # or pick the slice size from a slice count
+# Create a set: 10% redundancy (names are stored relative to the .par2 file's directory)
+oxipar create -r 10 archive.par2 file1.bin dir/file2.txt
+
+# Fixed slice size, exactly 40 recovery slices in 4 equal files
+oxipar create -s 4096 -c 40 -n 4 archive.par2 file1.bin
 
 # Show what a PAR2 set contains
 oxipar inspect archive.par2
 ```
 
-For the same files and slice size, the index file is byte-identical to the one
-par2cmdline writes, except for the Creator packet. Empty files are skipped with a
-warning, as par2cmdline does.
+The options follow par2cmdline: `-s`/`-b` for the slice size, `-r`/`-c` for the
+amount of recovery data, `-n`/`-u` for the volume layout. For the same files and
+options, every file oxipar writes is byte-identical to the one par2cmdline writes,
+recovery data included, except for the Creator packet. Empty files are skipped with
+a warning, as par2cmdline does.
 
 `inspect` loads the given file and its recovery volumes (`name.volXX+YY.par2`).
 It prints the recovery set ID, the slice size, the files (name, size, MD5), the
