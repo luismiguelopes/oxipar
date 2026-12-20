@@ -8,14 +8,17 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
 
+use crate::body::SliceChecksum;
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
+use crate::encoder::RecoveryEncoder;
 use crate::hash::{FileId, Md5Hash, RecoverySetId, md5};
-use crate::hashing::{FileHasher, FileHashes, MD5_16K_LEN};
+use crate::hashing::{FileHashes, MD5_16K_LEN, SliceHasherPool, WholeFileHasher};
 use crate::packet::{PacketType, encode_packet};
 use crate::recovery::{
-    PlanError, RecoveryEncoder, VolumePlan, VolumeScheme, plan_volumes, slices_for_percent,
-    volume_file_names, write_volume,
+    PlanError, VolumePlan, VolumeScheme, plan_volumes, slices_for_percent, volume_file_names,
+    write_volume,
 };
 use crate::volume::split_par2_name;
 
@@ -362,6 +365,8 @@ pub struct CreateOptions {
     pub base_path: Option<PathBuf>,
     /// Creator text. Defaults to [`default_creator`].
     pub creator: Option<String>,
+    /// Threads for the recovery computation. Defaults to every available CPU.
+    pub threads: Option<usize>,
 }
 
 /// How the slice size is chosen.
@@ -392,6 +397,7 @@ impl Default for CreateOptions {
             scheme: VolumeScheme::Variable,
             base_path: None,
             creator: None,
+            threads: None,
         }
     }
 }
@@ -542,26 +548,37 @@ pub fn create_set(
         usize::try_from(slice_size).map_err(|_| CreateError::InvalidSliceSize(slice_size))?;
 
     // 3. One pass over every file, in Main order: hashes and recovery data.
+    let threads = options
+        .threads
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()))
+        .max(1);
     let mut encoder = (recovery_count > 0).then(|| {
-        RecoveryEncoder::new(
+        RecoveryEncoder::with_threads(
             slice_len,
             input_slices as usize,
             (0..recovery_count).collect(),
+            threads,
         )
     });
-    let mut files = Vec::with_capacity(planned.len());
+    // Slice checksums are computed on helper threads; the whole-file MD5, which is
+    // sequential, stays on this thread.
+    let hash_threads = threads.clamp(1, 4);
+    let mut slice_hasher = SliceHasherPool::new(slice_size, hash_threads);
+    let mut whole_files = Vec::with_capacity(planned.len());
     let mut next_slice = 0usize;
     let mut buf = vec![0u8; slice_len];
     for p in &planned {
         let file = File::open(p.path).map_err(|e| io_err(p.path, e))?;
         let mut reader = BufReader::with_capacity(slice_len.clamp(64 * 1024, 4 << 20), file);
-        let mut hasher = FileHasher::new(slice_size);
+        let mut whole = WholeFileHasher::new();
+        let first_slice = next_slice;
         loop {
             let n = read_full(&mut reader, &mut buf).map_err(|e| io_err(p.path, e))?;
             if n == 0 {
                 break;
             }
-            hasher.update(&buf[..n]);
+            whole.update(&buf[..n]);
+            slice_hasher.submit(next_slice, buf[..n].to_vec());
             if let Some(enc) = encoder.as_mut() {
                 enc.add_input_slice(next_slice, &buf[..n]);
             }
@@ -570,15 +587,33 @@ pub fn create_set(
                 break;
             }
         }
-        let hashes = hasher.finish();
-        if hashes.length != p.length {
+        let (length, md5, md5_16k) = whole.finish();
+        if length != p.length {
             return Err(CreateError::InputChanged(p.path.to_path_buf()));
         }
+        whole_files.push((p, length, md5, md5_16k, first_slice..next_slice));
+    }
+    let mut checksums = slice_hasher.finish();
+    let mut files = Vec::with_capacity(planned.len());
+    for (p, length, md5, md5_16k, range) in whole_files {
+        let slices: Option<Vec<SliceChecksum>> = checksums
+            .get_mut(range)
+            .map(|sums| sums.iter_mut().map(Option::take).collect())
+            .unwrap_or_default();
+        let Some(slices) = slices else {
+            // A slice never came back from the hashing threads.
+            return Err(CreateError::InputChanged(p.path.to_path_buf()));
+        };
         files.push((
             p.order,
             NewFile {
                 name: p.name.clone(),
-                hashes,
+                hashes: FileHashes {
+                    length,
+                    md5,
+                    md5_16k,
+                    slices,
+                },
             },
         ));
     }

@@ -242,6 +242,7 @@ fn existing_volume_blocks_creation_and_nothing_is_written() {
         scheme: VolumeScheme::Variable,
         base_path: Some(fixture("basic")),
         creator: None,
+        threads: None,
     };
     let err = create_set(
         &tmp.path().join("s.par2"),

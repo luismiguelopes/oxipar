@@ -32,6 +32,7 @@
 
 pub mod body;
 pub mod create;
+pub mod encoder;
 mod error;
 pub mod gf16;
 pub mod hash;
@@ -49,11 +50,12 @@ pub use body::{
 pub use create::{
     CreateError, CreateOptions, CreateReport, IndexSet, NewFile, Redundancy, Slicing, create_set,
 };
+pub use encoder::RecoveryEncoder;
 pub use error::Error;
 pub use hash::{FileId, Md5Hash, RecoverySetId};
 pub use hashing::{FileHasher, FileHashes, hash_reader};
 pub use packet::{PacketHeader, PacketType};
-pub use recovery::{RecoveryEncoder, VolumePlan, VolumeScheme};
+pub use recovery::{VolumePlan, VolumeScheme};
 pub use scanner::{PacketDefect, PacketScanner, RecoverySliceRef, ScanEvent};
 pub use set::{
     FileEntry, IssueKind, LoadResult, PacketIssue, RecoverySet, RecoverySliceLocation, SetLoader,

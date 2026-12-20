@@ -2,6 +2,8 @@
 //! computed in a single pass over the data.
 
 use std::io::{self, Read};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
 use md5::{Digest, Md5};
 
@@ -144,6 +146,120 @@ pub fn slice_checksum(data: &[u8], slice_size: u64) -> SliceChecksum {
         })
 }
 
+/// MD5 of a whole file and of its first 16 KiB, without the per-slice work.
+#[derive(Debug, Clone, Default)]
+pub struct WholeFileHasher {
+    length: u64,
+    full: Md5,
+    head: Md5,
+}
+
+impl WholeFileHasher {
+    /// Creates an empty hasher.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds the next bytes of the file.
+    pub fn update(&mut self, data: &[u8]) {
+        self.full.update(data);
+        if self.length < MD5_16K_LEN {
+            let take = (MD5_16K_LEN - self.length).min(data.len() as u64) as usize;
+            self.head.update(&data[..take]);
+        }
+        self.length += data.len() as u64;
+    }
+
+    /// Returns `(length, md5, md5_16k)`.
+    pub fn finish(self) -> (u64, Md5Hash, Md5Hash) {
+        (
+            self.length,
+            Md5Hash(self.full.finalize().into()),
+            Md5Hash(self.head.finalize().into()),
+        )
+    }
+}
+
+/// A job for the slice hashing threads: a global slice number and its bytes.
+type SliceJob = (usize, Vec<u8>);
+
+/// Computes slice checksums (MD5 and CRC32 of each zero-padded slice) on
+/// background threads, while the caller keeps reading.
+///
+/// Slices are independent, so they can be hashed in any order and in parallel. The
+/// MD5 of the whole file is inherently sequential and stays with the caller (see
+/// [`WholeFileHasher`]).
+#[derive(Debug)]
+pub struct SliceHasherPool {
+    jobs: Option<mpsc::SyncSender<SliceJob>>,
+    results: mpsc::Receiver<(usize, SliceChecksum)>,
+    workers: Vec<thread::JoinHandle<()>>,
+    submitted: usize,
+}
+
+impl SliceHasherPool {
+    /// Starts `threads` workers (at least 1) for slices of `slice_size` bytes.
+    pub fn new(slice_size: u64, threads: usize) -> Self {
+        let (job_tx, job_rx) = mpsc::sync_channel::<SliceJob>(4 * threads.max(1));
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (result_tx, results) = mpsc::channel();
+        let workers = (0..threads.max(1))
+            .map(|_| {
+                let job_rx = Arc::clone(&job_rx);
+                let result_tx = result_tx.clone();
+                thread::spawn(move || {
+                    loop {
+                        // A poisoned lock means another worker panicked: stop.
+                        let job = match job_rx.lock() {
+                            Ok(rx) => rx.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok((index, data)) = job else { return };
+                        let sum = slice_checksum(&data, slice_size);
+                        if result_tx.send((index, sum)).is_err() {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        Self {
+            jobs: Some(job_tx),
+            results,
+            workers,
+            submitted: 0,
+        }
+    }
+
+    /// Queues slice number `index`. Blocks while the workers are far behind.
+    pub fn submit(&mut self, index: usize, data: Vec<u8>) {
+        if let Some(jobs) = &self.jobs {
+            if jobs.send((index, data)).is_ok() {
+                self.submitted += 1;
+            }
+        }
+    }
+
+    /// Waits for every queued slice and returns the checksums, indexed by slice
+    /// number (`None` for numbers that were never submitted).
+    pub fn finish(mut self) -> Vec<Option<SliceChecksum>> {
+        self.jobs = None; // closes the queue: workers exit once it is drained
+        let mut out = Vec::new();
+        for (index, sum) in self.results.iter().take(self.submitted) {
+            if out.len() <= index {
+                out.resize(index + 1, None);
+            }
+            out[index] = Some(sum);
+        }
+        for worker in self.workers.drain(..) {
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +325,24 @@ mod tests {
             hasher.update(piece);
         }
         assert_eq!(hasher.finish(), one);
+    }
+
+    #[test]
+    fn pool_matches_sequential_hashing() {
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i * 13 % 256) as u8).collect();
+        let expected = hash_reader(&data[..], 4096).unwrap();
+        let mut pool = SliceHasherPool::new(4096, 3);
+        let mut whole = WholeFileHasher::new();
+        for (i, chunk) in data.chunks(4096).enumerate() {
+            whole.update(chunk);
+            pool.submit(i, chunk.to_vec());
+        }
+        let sums: Vec<SliceChecksum> = pool.finish().into_iter().map(Option::unwrap).collect();
+        assert_eq!(sums, expected.slices);
+        assert_eq!(
+            whole.finish(),
+            (expected.length, expected.md5, expected.md5_16k)
+        );
     }
 
     #[test]

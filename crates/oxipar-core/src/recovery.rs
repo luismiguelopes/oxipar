@@ -1,8 +1,9 @@
 //! Recovery slice generation and the layout of recovery volume files.
 //!
 //! Recovery slice `e` (the exponent) is `sum_i c_i^e * D_i` over all input slices
-//! `D_i`, in GF(2^16), word by word. This is the plain, single-threaded reference
-//! encoder: every output slice is kept in memory while the input is streamed once.
+//! `D_i`, in GF(2^16), word by word. [`ReferenceEncoder`] computes exactly that,
+//! simply and slowly. The fast encoder used for creation is
+//! [`crate::encoder::RecoveryEncoder`], and it is tested against this one.
 
 use std::io::{self, Write};
 
@@ -15,16 +16,17 @@ use crate::packet::{PacketType, encode_packet};
 /// group order so that every slice is distinct.
 pub const MAX_RECOVERY_SLICES: u32 = 65535;
 
-/// Accumulates recovery slices while input slices are fed to it.
+/// The simple, single-threaded reference encoder: one table-driven
+/// multiply-accumulate per (input, output) pair.
 #[derive(Debug)]
-pub struct RecoveryEncoder {
+pub struct ReferenceEncoder {
     slice_size: usize,
     exponents: Vec<u32>,
     constant_logs: Vec<u16>,
     outputs: Vec<Vec<u8>>,
 }
 
-impl RecoveryEncoder {
+impl ReferenceEncoder {
     /// Prepares an encoder for `input_slices` input slices of `slice_size` bytes,
     /// producing one recovery slice per exponent.
     ///
@@ -328,7 +330,7 @@ mod tests {
         // Three tiny input slices of 4 bytes (2 words each), the last one partial.
         let inputs: [&[u8]; 3] = [&[1, 0, 2, 0], &[0xFF, 0xFF, 0, 1], &[7, 0]];
         let exponents = vec![0, 1, 5];
-        let mut enc = RecoveryEncoder::new(4, 3, exponents.clone());
+        let mut enc = ReferenceEncoder::new(4, 3, exponents.clone());
         // Feed in a scrambled order: the result must not depend on it.
         for i in [2, 0, 1] {
             enc.add_input_slice(i, inputs[i]);

@@ -53,6 +53,9 @@ enum Command {
         /// Make the recovery files (nearly) equal in size instead of doubling.
         #[arg(short = 'u', long)]
         uniform: bool,
+        /// Threads for the recovery computation (default: every CPU).
+        #[arg(short = 't', long)]
+        threads: Option<usize>,
         /// Directory the stored file names are relative to.
         #[arg(short = 'B', long = "base-path")]
         base_path: Option<PathBuf>,
@@ -84,6 +87,7 @@ fn main() -> ExitCode {
             recovery_count,
             recovery_files,
             uniform,
+            threads,
             base_path,
             output,
             files,
@@ -104,6 +108,7 @@ fn main() -> ExitCode {
                 },
                 base_path,
                 creator: None,
+                threads,
             };
             create(output, &files, &options)
         }
