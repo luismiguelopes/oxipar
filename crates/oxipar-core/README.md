@@ -52,5 +52,6 @@ A complete example: [`examples/roundtrip.rs`](https://github.com/luismiguelopes/
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
-[MIT license](LICENSE-MIT), at your option.
+oxipar-core is free software, available under either the
+[MIT license](https://github.com/luismiguelopes/oxipar/blob/main/LICENSE-MIT) or the
+[Apache License 2.0](https://github.com/luismiguelopes/oxipar/blob/main/LICENSE-APACHE), whichever you prefer.

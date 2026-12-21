@@ -209,9 +209,6 @@ OXIPAR_CROSSVAL_CASES=500 cargo test --release -p oxipar --test crossval -- --ig
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/luismiguelopes/oxipar/blob/main/LICENSE-APACHE) or
-[MIT license](https://github.com/luismiguelopes/oxipar/blob/main/LICENSE-MIT), at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for
-inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual
-licensed as above, without any additional terms or conditions.
+oxipar is free software, available under either the
+[MIT license](https://github.com/luismiguelopes/oxipar/blob/main/LICENSE-MIT) or the
+[Apache License 2.0](https://github.com/luismiguelopes/oxipar/blob/main/LICENSE-APACHE), whichever you prefer.
