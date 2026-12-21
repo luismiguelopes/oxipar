@@ -1,0 +1,98 @@
+name: Homebrew
+
+# When a release is published (the draft from release.yml, published by hand),
+# points the formula in luismiguelopes/homebrew-oxipar at its archives (url and
+# sha256), pushes the change, then installs and tests the formula from the tap.
+# Pre-releases are skipped.
+#
+# Run by hand with a tag to redo it for an existing release; nothing is pushed if
+# the formula already points there.
+#
+# Needs the secret HOMEBREW_TAP_DEPLOY_KEY: the private half of an SSH deploy key
+# with write access to luismiguelopes/homebrew-oxipar, and to nothing else.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap
+
+jobs:
+  update:
+    name: update the formula
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checksums of the release
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad tag $TAG"; exit 1; }
+          gh release download "$TAG" -p SHA256SUMS -D "$RUNNER_TEMP"
+          cat "$RUNNER_TEMP/SHA256SUMS"
+      - name: Clone the tap
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tap_key
+          chmod 600 ~/.ssh/tap_key
+          # GitHub's published host key (https://api.github.com/meta).
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" \
+            > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/tap_key -o IdentitiesOnly=yes"
+          git clone -q git@github.com:luismiguelopes/homebrew-oxipar.git "$RUNNER_TEMP/tap"
+      - name: Update and push
+        run: |
+          version=${TAG#v}
+          python3 scripts/update-formula.py "$version" "$RUNNER_TEMP/SHA256SUMS" \
+            "$RUNNER_TEMP/tap/Formula/oxipar.rb"
+          cd "$RUNNER_TEMP/tap"
+          git diff
+          if git diff --quiet; then
+            echo "The formula already points at $version."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -am "oxipar $version"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/tap_key -o IdentitiesOnly=yes"
+          git push -q origin HEAD
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/tap_key
+
+  test:
+    name: install from the tap (${{ matrix.os }})
+    needs: update
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Install and test
+        run: |
+          if ! command -v brew >/dev/null; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          brew tap luismiguelopes/oxipar
+          brew install oxipar
+          brew test oxipar
+          oxipar --version | tee version.txt
+          grep -qx "oxipar ${TAG#v}" version.txt
