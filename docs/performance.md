@@ -116,6 +116,44 @@ of the file, so every slice has moved and the whole file must be searched.
 | 2000 files (113 MB), intact           | 0.48 s |      0.83 s |            0.41 s |
 | 2000 files, one missing, one extended | 0.48 s |      0.83 s |            0.41 s |
 
+## Repair (Phase 7)
+
+`oxipar repair` (see `crates/oxipar-core/src/repair.rs`) recomputes the `m` missing
+slices in two passes over the data, both on the encoder's engine:
+
+1. `S_e = R_e + sum_{i available} c_i^e * D_i` for the `m` recovery exponents used:
+   the ordinary encoder, fed with every available slice. This is the bulk of the
+   work, about as much as creating `m` recovery slices.
+2. `D = A^-1 * S`: the same engine with an explicit `m x m` matrix of factors.
+
+**Solving.** `A[k][j] = c_j^e_k` is inverted by Gauss-Jordan elimination, `O(m^3)`.
+Done naively (log/antilog tables, one element at a time) that dominated large
+repairs: 67 s for 3000 missing slices. The augmented matrix `[A | I]` is now stored
+chunk-major like the encoder's data, so eliminating a column (adding multiples of
+the pivot row to every other row) is one call of the encoder kernel: nibble
+multiples, AVX2, threads over column ranges, and the chunks left of the pivot
+column skipped. If the first `m` exponents give a singular matrix, a slower
+incremental solver picks independent exponents one at a time instead.
+
+40 MiB file, 4096-byte slices, the last `m` slices cut off:
+
+| Missing slices | naive solver | oxipar | par2cmdline | par2cmdline-turbo |
+|---------------:|-------------:|-------:|------------:|------------------:|
+| 1000           |       3.1 s  | 0.96 s |             |                   |
+| 2000           |      21.1 s  | 2.36 s |     109.7 s |            3.18 s |
+| 3000           |      66.8 s  | 4.97 s |             |            5.55 s |
+
+`scripts/bench-repair.sh`: 512 MiB, 2000 slices, 200 recovery slices, one file;
+each tool repairs a fresh copy, best of 2 (the time includes verification and
+writing the 512 MiB file).
+
+| Damage                   | oxipar | par2cmdline | par2cmdline-turbo |
+|--------------------------|-------:|------------:|------------------:|
+| 1% of slices corrupted   | 2.19 s |      2.48 s |            2.89 s |
+| 5% of slices corrupted   | 2.85 s |      9.36 s |            4.12 s |
+| 10% of slices corrupted  | 3.40 s |     17.60 s |            4.93 s |
+| last 5% cut off          | 2.61 s |      9.37 s |            2.58 s |
+
 ## Known limits and next steps
 
 - **Memory:** all `R` recovery slices are held in memory (`R x slice size`, e.g.
@@ -130,5 +168,10 @@ of the file, so every slice has moved and the whole file must be searched.
   hashed in parallel.
 - **Loading the set** is sequential: with many recovery volumes, each could be
   scanned by its own thread (about 0.2 s of the 0.48 s for the 2000-file set).
+- **Repair memory:** the `m` partial sums, the `m` rebuilt slices and the
+  `m x 2m` matrix are in memory at once (about `3 x m x slice size`). A memory
+  limit with several passes belongs with `-m` (Phase 8).
+- **Repair reads the available slices twice**: once to compute `S`, once to write
+  the rebuilt files. The second read usually comes from the page cache.
 - **Verification memory:** each thread holds about two slices plus 8 MiB, and the
   thread count is capped so all of them stay under 1 GiB.

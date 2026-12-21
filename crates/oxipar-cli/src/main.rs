@@ -2,14 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use oxipar_core::{
     CreateError, CreateOptions, FileStatus, IssueKind, LoadResult, Outcome, PacketDefect,
-    RecoverySet, Redundancy, Slicing, VerifyOptions, VerifyReport, VolumeScheme, create_set,
-    discover_volumes, load_files, verify_set,
+    RecoverySet, Redundancy, RepairAction, RepairError, RepairOptions, Slicing, VerifyOptions,
+    VerifyReport, VolumeScheme, create_set, discover_volumes, load_files, repair_set, verify_set,
 };
 
 /// Exit codes, the same as par2cmdline's.
@@ -24,6 +24,8 @@ mod exit {
     pub const INVALID_ARGUMENTS: u8 = 3;
     /// Critical packets (Main, file descriptions) are missing.
     pub const INSUFFICIENT_CRITICAL_DATA: u8 = 4;
+    /// `repair`: the repair was attempted and failed.
+    pub const REPAIR_FAILED: u8 = 5;
     /// Reading or writing failed.
     pub const IO_ERROR: u8 = 6;
 }
@@ -102,6 +104,30 @@ enum Command {
         /// Other files to search for data, such as renamed copies.
         extra: Vec<PathBuf>,
     },
+    /// Repair the files protected by a PAR2 set.
+    ///
+    /// Damaged files are kept as `name.1` (or the next free number). Renamed or
+    /// swapped files are moved back into place. Exit code: 0 repaired or nothing to
+    /// repair, 2 repair not possible, 3 invalid arguments, 4 critical packets
+    /// missing, 5 repair failed, 6 I/O error.
+    Repair {
+        /// Directory the stored file names are relative to (default: the directory of
+        /// the .par2 file).
+        #[arg(short = 'B', long = "base-path")]
+        base_path: Option<PathBuf>,
+        /// Threads (default: one per logical CPU to verify, one per physical core
+        /// to compute).
+        #[arg(short = 't', long)]
+        threads: Option<usize>,
+        /// Print only the conclusion.
+        #[arg(short = 'q', long)]
+        quiet: bool,
+        /// The .par2 file. Its recovery volumes (`.volXX+YY.par2`) are loaded too.
+        file: PathBuf,
+        /// Other files to search for data, such as renamed copies. A whole copy of
+        /// a file of the set is moved into place.
+        extra: Vec<PathBuf>,
+    },
     /// Show the contents of a PAR2 set.
     Inspect {
         /// A .par2 file. Its recovery volumes (`.volXX+YY.par2`) are loaded too.
@@ -166,6 +192,13 @@ fn main() -> ExitCode {
             file,
             extra,
         } => verify(file, extra, base_path, threads, quiet),
+        Command::Repair {
+            base_path,
+            threads,
+            quiet,
+            file,
+            extra,
+        } => repair(file, extra, base_path, threads, quiet),
         Command::Inspect {
             file,
             extra,
@@ -214,24 +247,26 @@ fn create(mut output: PathBuf, files: &[PathBuf], options: &CreateOptions) -> Ex
     }
 }
 
-fn verify(
-    file: PathBuf,
+/// Loads the set and verifies its files, printing the verification unless `quiet`.
+/// Returns the exit code to stop with when there is nothing more to do.
+fn load_and_verify(
+    file: &Path,
     extra: Vec<PathBuf>,
     base_path: Option<PathBuf>,
     threads: Option<usize>,
     quiet: bool,
-) -> ExitCode {
-    let loaded = collect_paths(file.clone(), Vec::new(), false).and_then(|p| load_files(&p));
+) -> Result<(LoadResult, VerifyReport), ExitCode> {
+    let loaded = collect_paths(file.to_path_buf(), Vec::new(), false).and_then(|p| load_files(&p));
     let result = match loaded {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::from(exit::INVALID_ARGUMENTS);
+            return Err(ExitCode::from(exit::INVALID_ARGUMENTS));
         }
     };
     let Some(set) = result.primary_set() else {
         eprintln!("error: no PAR2 packets found");
-        return ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA);
+        return Err(ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA));
     };
     let base_dir = base_path.unwrap_or_else(|| {
         file.parent()
@@ -247,7 +282,7 @@ fn verify(
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA);
+            return Err(ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA));
         }
     };
     if !quiet {
@@ -258,14 +293,91 @@ fn verify(
         );
         print_verify(&report);
     }
-    let outcome = report.outcome();
-    print_conclusion(&report, outcome);
-    ExitCode::from(match outcome {
+    Ok((result, report))
+}
+
+fn outcome_code(outcome: Outcome) -> u8 {
+    match outcome {
         Outcome::AllCorrect => exit::SUCCESS,
         Outcome::RepairPossible => exit::REPAIR_POSSIBLE,
         Outcome::RepairNotPossible => exit::REPAIR_NOT_POSSIBLE,
         Outcome::InsufficientCriticalData => exit::INSUFFICIENT_CRITICAL_DATA,
-    })
+    }
+}
+
+fn verify(
+    file: PathBuf,
+    extra: Vec<PathBuf>,
+    base_path: Option<PathBuf>,
+    threads: Option<usize>,
+    quiet: bool,
+) -> ExitCode {
+    let (_, report) = match load_and_verify(&file, extra, base_path, threads, quiet) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let outcome = report.outcome();
+    print_conclusion(&report, outcome);
+    ExitCode::from(outcome_code(outcome))
+}
+
+fn repair(
+    file: PathBuf,
+    extra: Vec<PathBuf>,
+    base_path: Option<PathBuf>,
+    threads: Option<usize>,
+    quiet: bool,
+) -> ExitCode {
+    let (result, report) = match load_and_verify(&file, extra, base_path, threads, quiet) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let outcome = report.outcome();
+    print_conclusion(&report, outcome);
+    if outcome != Outcome::RepairPossible {
+        return ExitCode::from(outcome_code(outcome));
+    }
+    let Some(set) = result.primary_set() else {
+        return ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA);
+    };
+    let started = std::time::Instant::now();
+    match repair_set(&result, set, &report, &RepairOptions { threads }) {
+        Ok(done) => {
+            if !quiet {
+                if done.slices_recomputed > 0 {
+                    println!(
+                        "Recomputed {} slice(s) from {} recovery slice(s) in {:.2} s.",
+                        done.slices_recomputed,
+                        done.recovery_slices_used.len(),
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                for f in &done.files {
+                    let action = match &f.action {
+                        RepairAction::Rebuilt => "rebuilt".to_owned(),
+                        RepairAction::Renamed { from } => {
+                            format!("renamed from \"{}\"", from.display())
+                        }
+                    };
+                    let backup = f.backup.as_ref().map_or_else(String::new, |b| {
+                        format!(", damaged file kept as \"{}\"", b.display())
+                    });
+                    println!("  {:<40} {action}{backup}", format!("\"{}\"", f.name));
+                }
+            }
+            println!("Repair complete.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(match e {
+                RepairError::InsufficientCriticalData => exit::INSUFFICIENT_CRITICAL_DATA,
+                RepairError::NotPossible { .. } => exit::REPAIR_NOT_POSSIBLE,
+                RepairError::Io { .. } | RepairError::Commit { .. } => exit::IO_ERROR,
+                _ => exit::REPAIR_FAILED,
+            })
+        }
+    }
 }
 
 fn print_verify(report: &VerifyReport) {

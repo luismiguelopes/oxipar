@@ -2,8 +2,8 @@
 //!
 //! A pure-Rust implementation of the PAR2 (Parity Volume Set 2.0) format.
 //!
-//! This version parses packets, aggregates them into recovery sets, and creates new
-//! sets: the index file and the recovery volumes. Verification and repair will follow.
+//! It parses packets, aggregates them into recovery sets, creates new sets (the index
+//! file and the recovery volumes), verifies the protected files and repairs them.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), oxipar_core::Error> {
@@ -43,6 +43,7 @@ pub mod hash;
 pub mod hashing;
 pub mod packet;
 pub mod recovery;
+pub mod repair;
 pub mod scanner;
 mod set;
 #[cfg(feature = "simd")]
@@ -63,6 +64,9 @@ pub use hash::{FileId, Md5Hash, RecoverySetId};
 pub use hashing::{FileHasher, FileHashes, hash_reader};
 pub use packet::{PacketHeader, PacketType};
 pub use recovery::{VolumePlan, VolumeScheme};
+pub use repair::{
+    RepairAction, RepairError, RepairOptions, RepairReport, RepairedFile, repair_set,
+};
 pub use scanner::{PacketDefect, PacketScanner, RecoverySliceRef, ScanEvent};
 pub use set::{
     FileEntry, IssueKind, LoadResult, PacketIssue, RecoverySet, RecoverySliceLocation, SetLoader,

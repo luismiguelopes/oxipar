@@ -1,0 +1,733 @@
+//! Repair of the files of a recovery set, from a [`VerifyReport`].
+//!
+//! 1. **Renames.** A file of the set that is damaged or missing, but whose whole
+//!    content was found in another file (a renamed copy given as an extra file, or two
+//!    files of the set swapped), is moved into place. No computation is needed.
+//! 2. **Solving.** Every other file is rebuilt slice by slice. Slices with an intact
+//!    copy somewhere are copied. The `m` missing slices `D_j` are computed from `m`
+//!    recovery slices: `R_e = sum_i c_i^e * D_i`, so
+//!    `S_e = R_e + sum_{i available} c_i^e * D_i = sum_{j missing} c_j^e * D_j`.
+//!    The `m x m` matrix `A[e][j] = c_j^e` is inverted by Gauss-Jordan elimination.
+//!    Recovery exponents are taken in ascending order, and one whose row depends on
+//!    the rows already taken is skipped, so a singular choice of exponents is never a
+//!    dead end while other recovery slices remain.
+//! 3. **Applying.** The `S_e` are computed with the fast encoder (all available
+//!    slices as inputs, the chosen exponents as outputs), and the missing slices with
+//!    the same engine applying the inverse matrix.
+//! 4. **Writing.** Every rebuilt file is first written to a temporary file next to it
+//!    and checked against its MD5. Only when all of them are correct are the damaged
+//!    originals renamed to `name.1` (or the next free number, as par2cmdline does)
+//!    and the new files moved into place. A failure before that point leaves every
+//!    file of the set untouched.
+//!
+//! Memory use is about three times `m * slice_size` bytes. A memory limit with
+//! several passes is planned.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use md5::{Digest, Md5};
+
+use crate::encoder::{RecoveryEncoder, SliceCombiner, WORDS, kernel};
+use crate::gf16::{input_constant_logs, inv, mul_add_words, recovery_factor, scale_words};
+use crate::hash::{FileId, Md5Hash};
+use crate::set::{LoadResult, RecoverySet};
+use crate::verify::{FileStatus, Outcome, VerifyReport, read_full};
+
+/// How to repair a set.
+#[derive(Debug, Clone, Default)]
+pub struct RepairOptions {
+    /// Threads for the computation. Defaults to one per physical core.
+    pub threads: Option<usize>,
+}
+
+/// Why a set could not be repaired. Unless the error is [`RepairError::Commit`],
+/// no file of the set was changed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RepairError {
+    /// Critical packets (Main, File Descriptions) are missing.
+    #[error("critical packets are missing: repair is not possible")]
+    InsufficientCriticalData,
+    /// More slices are missing than there are recovery slices.
+    #[error(
+        "repair is not possible: {missing} slice(s) missing, {available} recovery slice(s) available"
+    )]
+    NotPossible {
+        /// Input slices to recompute.
+        missing: u64,
+        /// Usable recovery slices.
+        available: u64,
+    },
+    /// The verification report does not describe this set.
+    #[error("the verification report does not match the recovery set")]
+    ReportMismatch,
+    /// The recovery slices are too dependent to solve for the missing slices.
+    #[error(
+        "only {usable} of the recovery slices are independent, {missing} are needed: repair failed"
+    )]
+    Singular {
+        /// Input slices to recompute.
+        missing: u64,
+        /// Independent recovery slices found.
+        usable: u64,
+    },
+    /// A file to repair has a stored name that is not a safe relative path.
+    #[error("cannot repair \"{name}\": unsafe name ({reason})")]
+    UnsafeName {
+        /// The stored name.
+        name: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// Something other than a regular file is in the way of a file to repair.
+    #[error("cannot repair \"{}\": it exists and is not a regular file", .0.display())]
+    NotAFile(PathBuf),
+    /// A rebuilt file does not match its MD5. The recovery data is inconsistent with
+    /// the set.
+    #[error("rebuilt \"{name}\" does not match its MD5: repair failed")]
+    Mismatch {
+        /// The stored name.
+        name: String,
+    },
+    /// Reading or writing failed before any file of the set was changed.
+    #[error("{}: {error}", path.display())]
+    Io {
+        /// The file being accessed.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        error: io::Error,
+    },
+    /// Moving files into place failed part way: some files may already be repaired.
+    #[error("{}: {error} (some files may already have been replaced)", path.display())]
+    Commit {
+        /// The file being moved.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        error: io::Error,
+    },
+}
+
+/// How a file was repaired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairAction {
+    /// Rebuilt from slices and recovery data.
+    Rebuilt,
+    /// Another file with the whole content was moved into place.
+    Renamed {
+        /// Where the content was.
+        from: PathBuf,
+    },
+}
+
+/// One repaired file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairedFile {
+    /// The file's ID.
+    pub file_id: FileId,
+    /// The stored name.
+    pub name: String,
+    /// Where the repaired file is.
+    pub path: PathBuf,
+    /// What was done.
+    pub action: RepairAction,
+    /// Where the damaged file was moved to, if there was one.
+    pub backup: Option<PathBuf>,
+}
+
+/// The result of [`repair_set`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairReport {
+    /// Exponents of the recovery slices used, ascending.
+    pub recovery_slices_used: Vec<u32>,
+    /// Number of input slices that were recomputed.
+    pub slices_recomputed: u64,
+    /// The repaired files, in the order of the report.
+    pub files: Vec<RepairedFile>,
+}
+
+/// Repairs the files of `set`, using a `report` from [`crate::verify_set`] made with
+/// the current state of the files. `loaded` gives the paths of the PAR2 files that
+/// hold the recovery slices.
+///
+/// When every file is complete, nothing is done and an empty report is returned.
+pub fn repair_set(
+    loaded: &LoadResult,
+    set: &RecoverySet,
+    report: &VerifyReport,
+    options: &RepairOptions,
+) -> Result<RepairReport, RepairError> {
+    match report.outcome() {
+        Outcome::AllCorrect => return Ok(RepairReport::default()),
+        Outcome::InsufficientCriticalData => return Err(RepairError::InsufficientCriticalData),
+        Outcome::RepairNotPossible => {
+            return Err(RepairError::NotPossible {
+                missing: report.missing_slices(),
+                available: report.recovery_slices,
+            });
+        }
+        Outcome::RepairPossible => {}
+    }
+    let main = set
+        .main
+        .as_ref()
+        .ok_or(RepairError::InsufficientCriticalData)?;
+    let slice_size = main.slice_size;
+    let slice_len = usize::try_from(slice_size).map_err(|_| RepairError::ReportMismatch)?;
+    if slice_size != report.slice_size {
+        return Err(RepairError::ReportMismatch);
+    }
+
+    // The layout: first global slice and MD5 of every file of the recovery set.
+    let mut first_slice: Vec<Option<usize>> = vec![None; report.files.len()];
+    let mut slice_data_len: Vec<usize> = Vec::new();
+    let mut md5_of: Vec<Option<Md5Hash>> = vec![None; report.files.len()];
+    for (t, file) in report.files.iter().enumerate() {
+        if !file.in_recovery_set {
+            continue;
+        }
+        md5_of[t] = set
+            .files
+            .get(&file.file_id)
+            .and_then(|e| e.description.as_ref())
+            .map(|d| d.md5);
+        first_slice[t] = Some(slice_data_len.len());
+        for k in 0..file.slice_count {
+            slice_data_len.push((file.length - k * slice_size).min(slice_size) as usize);
+        }
+    }
+    if slice_data_len.len() != report.slices.len()
+        || md5_of
+            .iter()
+            .zip(&report.files)
+            .any(|(m, f)| f.in_recovery_set && m.is_none())
+    {
+        return Err(RepairError::ReportMismatch);
+    }
+
+    // The files to repair, and what is in their way.
+    let todo: Vec<usize> = (0..report.files.len())
+        .filter(|&t| {
+            report.files[t].in_recovery_set && report.files[t].status != FileStatus::Complete
+        })
+        .collect();
+    let mut paths: HashMap<usize, PathBuf> = HashMap::new();
+    for &t in &todo {
+        let file = &report.files[t];
+        let path = match (&file.path, &file.status) {
+            (Some(p), _) => p.clone(),
+            (None, FileStatus::UnsafeName(reason)) => {
+                return Err(RepairError::UnsafeName {
+                    name: file.name.clone(),
+                    reason,
+                });
+            }
+            (None, _) => return Err(RepairError::ReportMismatch),
+        };
+        if let Ok(m) = fs::symlink_metadata(&path) {
+            if !m.is_file() && !m.file_type().is_symlink() {
+                return Err(RepairError::NotAFile(path));
+            }
+        }
+        paths.insert(t, path);
+    }
+
+    // Whole copies found elsewhere: extra files, or damaged files of the set that
+    // are a copy of another (swapped files). Each source is used once.
+    let index_of: HashMap<FileId, usize> =
+        todo.iter().map(|&t| (report.files[t].file_id, t)).collect();
+    let mut renames: HashMap<usize, PathBuf> = HashMap::new();
+    let mut used: HashSet<PathBuf> = HashSet::new();
+    let candidates = report
+        .files
+        .iter()
+        .filter(|f| f.in_recovery_set && f.status == FileStatus::Damaged)
+        .filter_map(|f| Some((f.matches?, f.path.clone()?)))
+        .chain(
+            report
+                .extras
+                .iter()
+                .filter(|e| e.error.is_none())
+                .filter_map(|e| Some((e.matches?, e.path.clone()))),
+        );
+    for (id, from) in candidates {
+        if let Some(&t) = index_of.get(&id) {
+            if !renames.contains_key(&t) && !used.contains(&from) && from != paths[&t] {
+                used.insert(from.clone());
+                renames.insert(t, from);
+            }
+        }
+    }
+
+    // The missing slices, and the recovery slices that will replace them.
+    let missing: Vec<usize> = (0..report.slices.len())
+        .filter(|&g| report.slices[g].is_none())
+        .collect();
+    let rebuild: Vec<usize> = todo
+        .iter()
+        .copied()
+        .filter(|t| !renames.contains_key(t))
+        .collect();
+    let exponents: Vec<u32> = set
+        .recovery_slices
+        .iter()
+        .filter(|(_, loc)| loc.slice.data_len == slice_size)
+        .map(|(&e, _)| e)
+        .collect();
+    if missing.len() > exponents.len() {
+        return Err(RepairError::NotPossible {
+            missing: missing.len() as u64,
+            available: exponents.len() as u64,
+        });
+    }
+    let threads = options
+        .threads
+        .unwrap_or_else(crate::cpus::default_threads)
+        .max(1);
+    let mut reader = SliceReader::default();
+    let mut recovered: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut used_exponents = Vec::new();
+    if !missing.is_empty() {
+        let logs = input_constant_logs(report.slices.len());
+        let missing_logs: Vec<u16> = missing.iter().map(|&g| logs[g]).collect();
+        let solution = solve_fast(&missing_logs, &exponents, threads)
+            .map_or_else(|| solve(&missing_logs, &exponents), Ok)
+            .map_err(|usable| RepairError::Singular {
+                missing: missing.len() as u64,
+                usable: usable as u64,
+            })?;
+        used_exponents = solution.exponents.clone();
+
+        // S_e = R_e + sum over available slices of c_i^e * D_i.
+        let mut encoder = RecoveryEncoder::with_threads(
+            slice_len,
+            report.slices.len(),
+            solution.exponents.clone(),
+            threads,
+        );
+        for (g, loc) in report.slices.iter().enumerate() {
+            if let Some(loc) = loc {
+                let path = &report.sources[loc.source];
+                let data = reader.read(path, loc.offset, slice_data_len[g])?;
+                encoder.add_input_slice(g, &data);
+            }
+        }
+        let partial = encoder.finish();
+        let mut combiner = SliceCombiner::new(
+            slice_len,
+            transpose(&solution.inverse, missing.len()),
+            missing.len(),
+            threads,
+        );
+        for (k, (e, mut sum)) in partial.into_iter().enumerate() {
+            let loc = set.recovery_slices[&e];
+            let path = PathBuf::from(loaded.source_name(loc.source));
+            let data = reader.read(&path, loc.slice.data_offset, slice_len)?;
+            if data.len() != slice_len {
+                return Err(RepairError::Io {
+                    path,
+                    error: io::ErrorKind::UnexpectedEof.into(),
+                });
+            }
+            for (s, d) in sum.iter_mut().zip(&data) {
+                *s ^= d;
+            }
+            combiner.add_input_slice(k, &sum);
+        }
+        for (row, data) in combiner.finish().into_iter().enumerate() {
+            recovered.insert(missing[solution.columns[row]], data);
+        }
+    }
+
+    // Write every rebuilt file to a temporary file and check it.
+    let mut temps: Vec<PathBuf> = Vec::new();
+    let result = (|| {
+        for &t in &rebuild {
+            let file = &report.files[t];
+            let path = &paths[&t];
+            let temp = temp_path(path);
+            temps.push(temp.clone());
+            let first = first_slice[t].unwrap_or_default();
+            let mut sources = (first..first + file.slice_count as usize).map(|g| {
+                let len = slice_data_len[g];
+                match (&report.slices[g], recovered.get(&g)) {
+                    (Some(loc), _) => reader.read(&report.sources[loc.source], loc.offset, len),
+                    (None, Some(data)) => Ok(data[..len].to_vec()),
+                    (None, None) => Err(RepairError::ReportMismatch),
+                }
+            });
+            let md5 = write_file(&temp, &mut sources)?;
+            if Some(md5) != md5_of[t] {
+                return Err(RepairError::Mismatch {
+                    name: file.name.clone(),
+                });
+            }
+        }
+        Ok(())
+    })();
+    drop(reader);
+    if let Err(e) = result {
+        for temp in &temps {
+            let _ = fs::remove_file(temp);
+        }
+        return Err(e);
+    }
+
+    // Commit: move the renamed copies next to their targets, back up what is in the
+    // way, then move everything into place.
+    let commit = |path: &Path, error: io::Error| RepairError::Commit {
+        path: path.to_path_buf(),
+        error,
+    };
+    let mut staged: HashMap<usize, PathBuf> = rebuild
+        .iter()
+        .zip(&temps)
+        .map(|(&t, temp)| (t, temp.clone()))
+        .collect();
+    for &t in &todo {
+        if let Some(from) = renames.get(&t) {
+            let temp = temp_path(&paths[&t]);
+            make_parent(&temp).map_err(|e| commit(&temp, e))?;
+            fs::rename(from, &temp).map_err(|e| commit(from, e))?;
+            staged.insert(t, temp);
+        }
+    }
+    let mut files = Vec::new();
+    for &t in &todo {
+        let path = &paths[&t];
+        let backup = if fs::symlink_metadata(path).is_ok() {
+            let backup = backup_path(path);
+            fs::rename(path, &backup).map_err(|e| commit(path, e))?;
+            Some(backup)
+        } else {
+            None
+        };
+        let temp = &staged[&t];
+        fs::rename(temp, path).map_err(|e| commit(path, e))?;
+        files.push(RepairedFile {
+            file_id: report.files[t].file_id,
+            name: report.files[t].name.clone(),
+            path: path.clone(),
+            action: match renames.get(&t) {
+                Some(from) => RepairAction::Renamed { from: from.clone() },
+                None => RepairAction::Rebuilt,
+            },
+            backup,
+        });
+    }
+    Ok(RepairReport {
+        recovery_slices_used: used_exponents,
+        slices_recomputed: missing.len() as u64,
+        files,
+    })
+}
+
+/// Reads slices, keeping the files open.
+#[derive(Debug, Default)]
+struct SliceReader {
+    open: HashMap<PathBuf, File>,
+}
+
+impl SliceReader {
+    /// Reads `len` bytes at `offset` (fewer at the end of the file).
+    fn read(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, RepairError> {
+        let io_error = |error| RepairError::Io {
+            path: path.to_path_buf(),
+            error,
+        };
+        if !self.open.contains_key(path) {
+            let file = File::open(path).map_err(io_error)?;
+            self.open.insert(path.to_path_buf(), file);
+        }
+        let Some(file) = self.open.get_mut(path) else {
+            return Err(RepairError::ReportMismatch);
+        };
+        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        let mut buf = vec![0u8; len];
+        let n = read_full(file, &mut buf).map_err(io_error)?;
+        if n != len {
+            return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(buf)
+    }
+}
+
+/// Writes the pieces to `path` (creating its directory) and returns their MD5.
+fn write_file(
+    path: &Path,
+    pieces: &mut dyn Iterator<Item = Result<Vec<u8>, RepairError>>,
+) -> Result<Md5Hash, RepairError> {
+    let io_error = |error| RepairError::Io {
+        path: path.to_path_buf(),
+        error,
+    };
+    make_parent(path).map_err(io_error)?;
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(path).map_err(io_error)?);
+    let mut hasher = Md5::new();
+    for piece in pieces {
+        let piece = piece?;
+        hasher.update(&piece);
+        out.write_all(&piece).map_err(io_error)?;
+    }
+    out.into_inner()
+        .map_err(|e| io_error(e.into_error()))?
+        .sync_all()
+        .map_err(io_error)?;
+    Ok(Md5Hash(hasher.finalize().into()))
+}
+
+fn make_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => fs::create_dir_all(dir),
+        _ => Ok(()),
+    }
+}
+
+/// `path` with `suffix` appended to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// The temporary file a repaired file is written to.
+fn temp_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".oxipar-tmp")
+}
+
+/// The first free `path.N`, N >= 1, as par2cmdline names its backups.
+fn backup_path(path: &Path) -> PathBuf {
+    (1u64..)
+        .map(|n| with_suffix(path, &format!(".{n}")))
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .unwrap_or_else(|| with_suffix(path, ".bak"))
+}
+
+/// `rows[r][c]` -> `out[c][r]` for an `n`-column matrix.
+fn transpose(rows: &[Vec<u16>], n: usize) -> Vec<Vec<u16>> {
+    (0..n)
+        .map(|c| rows.iter().map(|row| row[c]).collect())
+        .collect()
+}
+
+/// The solved system.
+#[derive(Debug)]
+struct Solution {
+    /// The exponents used, ascending; `exponents[k]` gives the `k`-th `S` vector.
+    exponents: Vec<u32>,
+    /// `inverse[row][k]`: factor of `S_k` in the missing slice of `columns[row]`.
+    inverse: Vec<Vec<u16>>,
+    /// The missing slice (index into the missing list) each row solves for.
+    columns: Vec<usize>,
+}
+
+/// Inverts the matrix `A[k][j] = c_j^e_k` for the first `m` exponents by
+/// Gauss-Jordan elimination on `[A | I]`. `None` if that matrix is singular.
+///
+/// The augmented matrix is stored chunk-major, like the encoder's data: for each
+/// run of [`WORDS`] columns, that run of every row. Eliminating a column then adds
+/// multiples of one row (the pivot) to all the others, which is exactly what the
+/// encoder kernel computes, with its SIMD and its threads.
+fn solve_fast(missing_logs: &[u16], exponents: &[u32], threads: usize) -> Option<Solution> {
+    let m = missing_logs.len();
+    if exponents.len() < m {
+        return None;
+    }
+    let chunks = (2 * m).div_ceil(WORDS);
+    let group = m * WORDS; // words per chunk position
+    let at = |row: usize, col: usize| (col / WORDS) * group + row * WORDS + col % WORDS;
+    let mut data = vec![0u16; chunks * group];
+    for (row, &e) in exponents[..m].iter().enumerate() {
+        for (col, &log) in missing_logs.iter().enumerate() {
+            data[at(row, col)] = recovery_factor(log, e);
+        }
+        data[at(row, m + row)] = 1;
+    }
+    let mut used = vec![false; m];
+    let mut pivot_of = vec![0usize; m];
+    let mut pivot_row = vec![0u16; chunks * WORDS];
+    for col in 0..m {
+        let p = (0..m).find(|&r| !used[r] && data[at(r, col)] != 0)?;
+        used[p] = true;
+        pivot_of[col] = p;
+        // Columns before `col` are zero in every row that is not yet a pivot, so the
+        // chunks before this column's are left alone.
+        let first = col / WORDS;
+        let scale = inv(data[at(p, col)])?;
+        for chunk in first..chunks {
+            let start = chunk * group + p * WORDS;
+            let words = &mut data[start..start + WORDS];
+            scale_words(words, scale);
+            pivot_row[chunk * WORDS..(chunk + 1) * WORDS].copy_from_slice(words);
+        }
+        let mut factors: Vec<u16> = (0..m).map(|r| data[at(r, col)]).collect();
+        factors[p] = 0;
+        let factors = [factors];
+        let outputs = &mut data[first * group..];
+        let inputs = &pivot_row[first * WORDS..];
+        let active = chunks - first;
+        let per_thread = active.div_ceil(threads.clamp(1, active));
+        if per_thread == active || active * group < 1 << 16 {
+            kernel(outputs, inputs, 1, &factors);
+        } else {
+            std::thread::scope(|scope| {
+                for (outs, ins) in outputs
+                    .chunks_mut(per_thread * group)
+                    .zip(inputs.chunks(per_thread * WORDS))
+                {
+                    let factors = &factors;
+                    scope.spawn(move || kernel(outs, ins, 1, factors));
+                }
+            });
+        }
+    }
+    let inverse = pivot_of
+        .iter()
+        .map(|&r| (0..m).map(|k| data[at(r, m + k)]).collect())
+        .collect();
+    Some(Solution {
+        exponents: exponents[..m].to_vec(),
+        inverse,
+        columns: (0..m).collect(),
+    })
+}
+
+/// Picks independent recovery exponents in ascending order and inverts the matrix
+/// `A[e][j] = c_j^e` by Gauss-Jordan elimination. When fewer than
+/// `missing_logs.len()` of the exponents are independent, returns how many are.
+fn solve(missing_logs: &[u16], exponents: &[u32]) -> Result<Solution, usize> {
+    let m = missing_logs.len();
+    // Each accepted row: coefficients over the missing slices, and the combination
+    // of the accepted exponents it stands for.
+    let mut coef: Vec<Vec<u16>> = Vec::with_capacity(m);
+    let mut comb: Vec<Vec<u16>> = Vec::with_capacity(m);
+    let mut pivots: Vec<usize> = Vec::with_capacity(m);
+    let mut taken: Vec<u32> = Vec::with_capacity(m);
+    for &e in exponents {
+        if taken.len() == m {
+            break;
+        }
+        let mut row: Vec<u16> = missing_logs
+            .iter()
+            .map(|&log| recovery_factor(log, e))
+            .collect();
+        let mut combo = vec![0u16; m];
+        combo[taken.len()] = 1;
+        for ((r, c), &p) in coef.iter().zip(&comb).zip(&pivots) {
+            let f = row[p];
+            if f != 0 {
+                mul_add_words(&mut row, r, f);
+                mul_add_words(&mut combo, c, f);
+            }
+        }
+        let Some(p) = row.iter().position(|&x| x != 0) else {
+            continue; // depends on the rows already taken
+        };
+        let Some(scale) = inv(row[p]) else {
+            continue;
+        };
+        scale_words(&mut row, scale);
+        scale_words(&mut combo, scale);
+        for (r, c) in coef.iter_mut().zip(comb.iter_mut()) {
+            let f = r[p];
+            if f != 0 {
+                mul_add_words(r, &row, f);
+                mul_add_words(c, &combo, f);
+            }
+        }
+        coef.push(row);
+        comb.push(combo);
+        pivots.push(p);
+        taken.push(e);
+    }
+    if taken.len() < m {
+        return Err(taken.len());
+    }
+    Ok(Solution {
+        exponents: taken,
+        inverse: comb,
+        columns: pivots,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gf16::mul;
+
+    #[test]
+    fn solution_inverts_the_matrix() {
+        let logs = input_constant_logs(40);
+        let missing: Vec<u16> = [3usize, 7, 8, 20, 39].iter().map(|&i| logs[i]).collect();
+        let exponents: Vec<u32> = (0..10).collect();
+        let s = solve(&missing, &exponents).unwrap();
+        assert_eq!(s.exponents, [0, 1, 2, 3, 4]);
+        // inverse * A = identity, with rows permuted by `columns`.
+        for (row, &col) in s.columns.iter().enumerate() {
+            for (j, &log) in missing.iter().enumerate() {
+                let mut x = 0u16;
+                for (k, &e) in s.exponents.iter().enumerate() {
+                    x ^= mul(s.inverse[row][k], recovery_factor(log, e));
+                }
+                assert_eq!(x, u16::from(j == col), "row {row}, column {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_solver_matches_the_incremental_one() {
+        let logs = input_constant_logs(3000);
+        let mut seed = 0x1234_5678u64;
+        for (m, threads) in [(1, 1), (5, 2), (12, 1), (130, 3), (300, 4)] {
+            let missing: Vec<u16> = (0..m)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    logs[(seed >> 33) as usize % logs.len()]
+                })
+                .collect::<std::collections::BTreeSet<u16>>()
+                .into_iter()
+                .collect();
+            let exponents: Vec<u32> = (0..missing.len() as u32 + 3).map(|e| e * 7).collect();
+            let fast = solve_fast(&missing, &exponents, threads).unwrap();
+            let slow = solve(&missing, &exponents).unwrap();
+            assert_eq!(fast.exponents, slow.exponents, "m {m}");
+            // Same inverse, up to the order of the rows.
+            for (row, &col) in slow.columns.iter().enumerate() {
+                assert_eq!(fast.inverse[col], slow.inverse[row], "m {m}, column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_solver_reports_singular_matrices() {
+        let logs = input_constant_logs(10);
+        assert!(solve_fast(&[logs[1], logs[4]], &[0, 65535, 9], 1).is_none());
+        assert!(solve_fast(&[logs[1], logs[4]], &[0], 1).is_none());
+    }
+
+    #[test]
+    fn dependent_exponents_are_skipped() {
+        let logs = input_constant_logs(10);
+        let missing = [logs[1], logs[4]];
+        // Exponent 65535 gives the same row as exponent 0.
+        let s = solve(&missing, &[0, 65535, 9]).unwrap();
+        assert_eq!(s.exponents, [0, 9]);
+        assert_eq!(solve(&missing, &[0, 65535]).unwrap_err(), 1);
+    }
+
+    #[test]
+    fn backup_names_count_up() {
+        let dir = std::env::temp_dir().join(format!("oxipar-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.bin");
+        assert_eq!(backup_path(&path), dir.join("f.bin.1"));
+        fs::write(dir.join("f.bin.1"), b"").unwrap();
+        assert_eq!(backup_path(&path), dir.join("f.bin.2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

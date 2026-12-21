@@ -4,10 +4,12 @@
 //! - Damage scenarios: par2cmdline must verify and repair sets created by oxipar.
 //! - Verification: `oxipar verify` must reach the same verdict (exit code) and count
 //!   the same available data slices as `par2 verify`.
+//! - Repair: the damage scenarios are repaired by `oxipar repair` too, on a copy, and
+//!   oxipar repairs sets created by par2cmdline.
 //! - Differential tests (ignored by default, they are slow): random files and
 //!   options, where oxipar's output must be byte-identical to par2cmdline's except
-//!   for the Creator packet; and random damage, where both must verify alike. Run
-//!   them with:
+//!   for the Creator packet; and random damage, where both must verify alike and,
+//!   when par2cmdline repairs, oxipar must restore every file too. Run them with:
 //!
 //!   ```sh
 //!   OXIPAR_CROSSVAL_CASES=500 cargo test -p oxipar-cli --test crossval -- --ignored
@@ -160,17 +162,52 @@ fn scenario(tag: &str, repairable: bool, damage: impl FnOnce(&Path)) {
     assert!(verify.status.success(), "clean set: {}", text(&verify));
 
     damage(tmp.path());
+    let copy = TempDir::new(&format!("{tag}-oxipar"));
+    copy_dir(tmp.path(), copy.path());
 
-    let repair = run("par2", tmp.path(), &["repair", "-q", "set.par2"]);
-    if repairable {
-        assert!(repair.status.success(), "{tag}: {}", text(&repair));
-        for (name, data) in &files {
-            let now = std::fs::read(tmp.path().join(name)).unwrap_or_default();
-            assert!(now == *data, "{tag}: {name} not restored");
+    for (program, dir) in [("par2", tmp.path()), (BIN, copy.path())] {
+        let repair = run(program, dir, &["repair", "-q", "set.par2"]);
+        if repairable {
+            assert!(
+                repair.status.success(),
+                "{tag} {program}: {}",
+                text(&repair)
+            );
+            assert_restored(dir, &files).unwrap_or_else(|e| panic!("{tag} {program}: {e}"));
+        } else {
+            assert!(
+                !repair.status.success(),
+                "{tag} {program}: repair should fail"
+            );
         }
-    } else {
-        assert!(!repair.status.success(), "{tag}: repair should fail");
     }
+    // oxipar refuses with par2cmdline's exit code.
+    if !repairable {
+        let ours = run(BIN, copy.path(), &["repair", "-q", "set.par2"]);
+        assert_eq!(ours.status.code(), Some(2), "{tag}: {}", text(&ours));
+    }
+}
+
+/// Copies the contents of `from` into the existing directory `to`.
+fn copy_dir(from: &Path, to: &Path) {
+    let status = Command::new("cp")
+        .arg("-R")
+        .arg(format!("{}/.", from.display()))
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Checks that every file has its original content.
+fn assert_restored(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    for (name, data) in files {
+        let now = std::fs::read(dir.join(name)).unwrap_or_default();
+        if now != *data {
+            return Err(format!("{name} not restored"));
+        }
+    }
+    Ok(())
 }
 
 fn corrupt(path: &Path, offsets: &[usize]) {
@@ -244,6 +281,33 @@ fn damage_beyond_capacity_is_refused() {
         // 20% of 82 slices = 16 recovery slices; destroy 37 input slices.
         std::fs::remove_file(d.join("big.bin")).unwrap();
     });
+}
+
+#[test]
+fn oxipar_repairs_par2cmdline_sets() {
+    if !par2_available() {
+        eprintln!("skipped: par2cmdline not installed");
+        return;
+    }
+    let tmp = TempDir::new("par2-made");
+    let files = scenario_files();
+    write_files(tmp.path(), &files);
+    let mut args = vec!["create", "-q", "-s4096", "-r60", "set.par2", "--"];
+    args.extend(files.iter().map(|(n, _)| n.as_str()));
+    let out = run("par2", tmp.path(), &args);
+    assert!(out.status.success(), "{}", text(&out));
+    std::fs::remove_file(tmp.path().join("big.bin")).unwrap();
+    corrupt(
+        &tmp.path().join("docs/notas-ação.txt"),
+        &[0, 20_000, 40_000],
+    );
+    std::fs::rename(tmp.path().join("medium.dat"), tmp.path().join("moved")).unwrap();
+    let out = run(BIN, tmp.path(), &["repair", "set.par2", "moved"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_restored(tmp.path(), &files).unwrap();
+    assert!(tmp.path().join("docs/notas-ação.txt.1").exists());
+    let verify = run("par2", tmp.path(), &["verify", "-q", "set.par2"]);
+    assert!(verify.status.success(), "{}", text(&verify));
 }
 
 // ---------------------------------------------------------------------------
@@ -644,6 +708,111 @@ fn differential_verify_random_damage() {
             failures.push(format!("{tag}: {e}"));
         }
     }
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} cases failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Creates a set of `files` with oxipar, applies `damage`, then repairs a copy with
+/// each tool. When par2cmdline repairs, oxipar must restore every file; when it
+/// refuses, oxipar must refuse too, unless it found more slices (see [`agree`]).
+fn compare_repair(
+    tag: &str,
+    files: &[(String, Vec<u8>)],
+    create_opts: &[&str],
+    damage: impl FnOnce(&Path) -> Vec<String>,
+) -> Result<Option<i32>, String> {
+    let tmp = TempDir::new(tag);
+    write_files(tmp.path(), files);
+    let mut args = vec!["create"];
+    args.extend(create_opts);
+    args.extend(["set.par2", "--"]);
+    args.extend(files.iter().map(|(n, _)| n.as_str()));
+    let out = run(BIN, tmp.path(), &args);
+    if !out.status.success() {
+        return Err(format!("{tag}: create failed: {}", text(&out)));
+    }
+    let extra = damage(tmp.path());
+    let copy = TempDir::new(&format!("{tag}-oxipar"));
+    copy_dir(tmp.path(), copy.path());
+    let mut args = vec!["repair", "set.par2"];
+    args.extend(extra.iter().map(String::as_str));
+    let theirs = run("par2", tmp.path(), &args);
+    let ours = run(BIN, copy.path(), &args);
+    let (tc, oc) = (theirs.status.code(), ours.status.code());
+    let result = match (tc, oc) {
+        (Some(0), Some(0)) | (Some(2), Some(0)) => assert_restored(copy.path(), files),
+        (Some(2), Some(2)) => Ok(()),
+        _ => Err(format!(
+            "par2 exit {tc:?}, oxipar exit {oc:?}:\n{}",
+            text(&ours)
+        )),
+    };
+    if result.is_err() {
+        if let Ok(keep) = std::env::var("OXIPAR_CROSSVAL_KEEP") {
+            let dest = Path::new(&keep).join(tmp.path().file_name().unwrap_or_default());
+            let _ = Command::new("cp")
+                .arg("-R")
+                .arg(tmp.path())
+                .arg(&dest)
+                .status();
+        }
+    }
+    result
+        .map(|()| tc)
+        .map_err(|e| format!("{tag} (extra {extra:?}): {e}"))
+}
+
+#[test]
+#[ignore = "slow: runs par2cmdline many times; use --ignored"]
+fn differential_repair_random_damage() {
+    if !par2_available() {
+        eprintln!("skipped: par2cmdline not installed");
+        return;
+    }
+    let cases: u64 = std::env::var("OXIPAR_CROSSVAL_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let seed: u64 = std::env::var("OXIPAR_CROSSVAL_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x5E_9A1D);
+    let mut rng = Rng(seed | 1);
+    let mut failures = Vec::new();
+    let mut tally = std::collections::BTreeMap::new();
+    for case in 0..cases {
+        let count = 1 + rng.below(4) as usize;
+        let files: Vec<(String, Vec<u8>)> = (0..count)
+            .map(|i| {
+                let size = match rng.below(8) {
+                    0 => 1 + rng.below(10) as usize,
+                    1 => 1024 * (1 + rng.below(40) as usize),
+                    _ => 1 + rng.below(120_000) as usize,
+                };
+                (format!("f{i}.bin"), rng.bytes(size))
+            })
+            .collect();
+        let slice = (4 * (16 + rng.below(1500))).to_string();
+        let redundancy = rng.pick(&["5", "10", "30", "60"]).to_string();
+        let opts = ["-s", slice.as_str(), "-r", redundancy.as_str()];
+        let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+        let mut damage_rng = Rng(rng.next() | 1);
+        let tag = format!(
+            "case {case}: {:?} -s{slice} -r{redundancy}",
+            files.iter().map(|(n, d)| (n, d.len())).collect::<Vec<_>>()
+        );
+        match compare_repair("diff-repair", &files, &opts, |d| {
+            random_damage(&mut damage_rng, d, &names)
+        }) {
+            Ok(code) => *tally.entry(code).or_insert(0) += 1,
+            Err(e) => failures.push(format!("{tag}: {e}")),
+        }
+    }
+    eprintln!("par2cmdline repair exit codes: {tally:?}");
     assert!(
         failures.is_empty(),
         "{} of {cases} cases failed:\n{}",

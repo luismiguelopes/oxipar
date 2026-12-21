@@ -217,6 +217,22 @@ tests in `crates/oxipar-cli/tests/crossval.rs`.
   renamed file is still recognised by its full MD5.
 - A damaged packet in a volume is skipped; the other packets are still used.
 
+## Repair (observed, par2cmdline 2.0.0)
+
+Derived by running `par2 repair`; see `compare_repair` in
+`crates/oxipar-cli/tests/crossval.rs`.
+
+- **Exit codes:** 0 when the repair succeeds, and also when nothing needed
+  repairing; 2 when repair is not possible (nothing is changed).
+- **Backups:** a damaged file is renamed to `name.1`, or the next free number
+  (`.2`, ...), and the repaired file takes its name. Missing directories are
+  created.
+- **Renames instead of rebuilds:** a renamed copy given as an extra file, or two
+  swapped files, are moved back into place with no recovery data used and no
+  backup left behind.
+- **Recovery slices used:** exactly as many as there are missing slices ("27
+  recovery blocks will be used to repair").
+
 ## Ambiguities found in the spec
 
 1. The header MD5 note ("includes the length as if it were appended") is unclear. In
@@ -242,3 +258,7 @@ tests in `crates/oxipar-cli/tests/crossval.rs`.
     type and file ID but different contents).
 12. The spec does not say where a client should look for a file's zero-padded last
     slice once the file has changed. Observed behaviour is above (Verification).
+13. The spec says nothing about the case where the chosen recovery slices give a
+    singular matrix. With the PAR 2.0 constants `A[e][j] = c_j^e` is not always
+    invertible (exponents `e` and `e + 65535` give equal rows, for a start). oxipar
+    then picks other exponents one at a time.

@@ -70,6 +70,26 @@ pub fn inv(a: u16) -> Option<u16> {
     log2(a).map(|l| exp2(u64::from(ORDER) - u64::from(l)))
 }
 
+/// `dst[k] ^= f * src[k]` for vectors of field elements.
+pub fn mul_add_words(dst: &mut [u16], src: &[u16], f: u16) {
+    let Some(lf) = log2(f) else {
+        return;
+    };
+    let t = &*TABLES;
+    for (d, &s) in dst.iter_mut().zip(src) {
+        if s != 0 {
+            *d ^= t.exp[lf as usize + t.log[s as usize] as usize];
+        }
+    }
+}
+
+/// `v[k] = f * v[k]` for a vector of field elements.
+pub fn scale_words(v: &mut [u16], f: u16) {
+    for x in v.iter_mut() {
+        *x = mul(*x, f);
+    }
+}
+
 /// Logarithms (base 2) of the constants of the first `count` input slices.
 ///
 /// The spec assigns input slice `i` the constant `2^n_i`, where `n_i` is the `i`-th
@@ -237,6 +257,22 @@ mod tests {
                 assert_eq!(t.mul(w), mul(f, w));
             }
         }
+    }
+
+    #[test]
+    fn word_vector_helpers() {
+        let src = [0u16, 1, 2, 0xFFFF, 0x1234];
+        let mut dst = [5u16, 6, 7, 8, 9];
+        mul_add_words(&mut dst, &src, 0xBEEF);
+        for k in 0..5 {
+            assert_eq!(dst[k], [5u16, 6, 7, 8, 9][k] ^ mul(0xBEEF, src[k]));
+        }
+        let before = dst;
+        mul_add_words(&mut dst, &src, 0);
+        assert_eq!(dst, before);
+        let mut v = src;
+        scale_words(&mut v, 3);
+        assert_eq!(v, src.map(|x| mul(x, 3)));
     }
 
     #[test]

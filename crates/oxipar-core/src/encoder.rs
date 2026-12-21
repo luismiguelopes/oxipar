@@ -37,7 +37,7 @@ fn encode_chunks(outputs: &mut [u16], inputs: &[u16], stride: usize, factors: &[
 
 /// Words (u16) per chunk: 256 bytes. Small enough that the 64 nibble multiples
 /// (16 KiB) fit twice in a 32 KiB L1 cache, for two hyper-threads.
-const WORDS: usize = 128;
+pub(crate) const WORDS: usize = 128;
 /// With at least this many recovery slices, the nibble-multiple tables pay off.
 const NIBBLE_THRESHOLD: usize = 12;
 /// Upper bound on the memory used to buffer one batch of input slices (two batches
@@ -182,6 +182,12 @@ pub(crate) fn encode_chunks_generic(
     }
 }
 
+/// Runs the fastest kernel build on chunk-major data: for every chunk position,
+/// `outputs[o] ^= sum_i factors[i][o] * inputs[i]` (see [`encode_chunks_generic`]).
+pub(crate) fn kernel(outputs: &mut [u16], inputs: &[u16], stride: usize, factors: &[Vec<u16>]) {
+    encode_chunks(outputs, inputs, stride, factors);
+}
+
 /// A batch of input slices in chunk-major layout (see [`encode_chunks`]).
 #[derive(Debug)]
 struct Batch {
@@ -216,18 +222,56 @@ fn encode_batch(
 /// is reused.
 type JobResult = (Vec<u16>, Batch);
 
-/// Accumulates recovery slices while input slices are fed to it.
-///
-/// Inputs are buffered and processed in batches by several threads. While one batch
-/// is being encoded in the background, the caller can already read and hash the
-/// next one. The result is identical to [`crate::recovery::ReferenceEncoder`].
+/// The factor by which each input is multiplied in each output.
 #[derive(Debug)]
-pub struct RecoveryEncoder {
+enum Coefficients {
+    /// Recovery slices: input `i` times `c_i^e` in the output with exponent `e`.
+    Powers {
+        constant_logs: Vec<u16>,
+        exponents: Vec<u32>,
+    },
+    /// An explicit matrix: `rows[i][o]` multiplies input `i` in output `o`.
+    Matrix { rows: Vec<Vec<u16>>, outputs: usize },
+}
+
+impl Coefficients {
+    fn inputs(&self) -> usize {
+        match self {
+            Self::Powers { constant_logs, .. } => constant_logs.len(),
+            Self::Matrix { rows, .. } => rows.len(),
+        }
+    }
+
+    fn outputs(&self) -> usize {
+        match self {
+            Self::Powers { exponents, .. } => exponents.len(),
+            Self::Matrix { outputs, .. } => *outputs,
+        }
+    }
+
+    /// The factors of input `index` in every output.
+    fn row(&self, index: usize) -> Vec<u16> {
+        match self {
+            Self::Powers {
+                constant_logs,
+                exponents,
+            } => {
+                let log = constant_logs[index];
+                exponents.iter().map(|&e| recovery_factor(log, e)).collect()
+            }
+            Self::Matrix { rows, .. } => rows[index].clone(),
+        }
+    }
+}
+
+/// The batching, multi-threaded engine behind [`RecoveryEncoder`] and
+/// [`SliceCombiner`]: computes `outputs[o] = sum_i factor(i, o) * inputs[i]`.
+#[derive(Debug)]
+struct Engine {
     slice_size: usize,
     /// Chunks per slice (the slice is zero-padded to a whole number of chunks).
     chunks: usize,
-    exponents: Vec<u32>,
-    constant_logs: Vec<u16>,
+    coefficients: Coefficients,
     /// All outputs in chunk-major layout, unless a background job owns them.
     outputs: Option<Vec<u16>>,
     /// The batch being encoded in the background, if any.
@@ -241,32 +285,15 @@ pub struct RecoveryEncoder {
     threads: usize,
 }
 
-impl RecoveryEncoder {
-    /// Prepares an encoder for `input_slices` input slices of `slice_size` bytes,
-    /// producing one recovery slice per exponent. Uses one thread per physical core.
-    ///
-    /// Memory use is about `exponents.len() * slice_size` bytes for the outputs, plus
-    /// up to 2 x 32 MiB of buffered input.
-    pub fn new(slice_size: usize, input_slices: usize, exponents: Vec<u32>) -> Self {
-        let threads = crate::cpus::default_threads();
-        Self::with_threads(slice_size, input_slices, exponents, threads)
-    }
-
-    /// Like [`RecoveryEncoder::new`], with an explicit thread count (at least 1).
-    pub fn with_threads(
-        slice_size: usize,
-        input_slices: usize,
-        exponents: Vec<u32>,
-        threads: usize,
-    ) -> Self {
+impl Engine {
+    fn new(slice_size: usize, coefficients: Coefficients, threads: usize) -> Self {
         let chunks = slice_size.div_ceil(2 * WORDS).max(1);
-        let outputs = vec![0u16; chunks * exponents.len() * WORDS];
+        let outputs = vec![0u16; chunks * coefficients.outputs() * WORDS];
         let batch_limit = (BATCH_BYTES / (2 * chunks * WORDS)).clamp(1, MAX_BATCH);
         Self {
             slice_size,
             chunks,
-            exponents,
-            constant_logs: input_constant_logs(input_slices),
+            coefficients,
             outputs: Some(outputs),
             job: None,
             batch: Batch {
@@ -279,11 +306,8 @@ impl RecoveryEncoder {
         }
     }
 
-    /// Adds input slice number `index` (global, in Main file order). `data` may be
-    /// shorter than the slice size (the last slice of a file): the rest counts as
-    /// zeros. Slices can be added in any order. Indices out of range are ignored.
-    pub fn add_input_slice(&mut self, index: usize, data: &[u8]) {
-        if index >= self.constant_logs.len() || self.exponents.is_empty() {
+    fn add_input_slice(&mut self, index: usize, data: &[u8]) {
+        if index >= self.coefficients.inputs() || self.coefficients.outputs() == 0 {
             return;
         }
         let capacity = self.batch_limit;
@@ -352,13 +376,7 @@ impl RecoveryEncoder {
         let factors: Vec<Vec<u16>> = batch
             .indices
             .iter()
-            .map(|&index| {
-                let log = self.constant_logs[index];
-                self.exponents
-                    .iter()
-                    .map(|&e| recovery_factor(log, e))
-                    .collect()
-            })
+            .map(|&index| self.coefficients.row(index))
             .collect();
         let (capacity, chunks, threads) = (self.batch_limit, self.chunks, self.threads);
         self.job = Some(thread::spawn(move || {
@@ -367,11 +385,11 @@ impl RecoveryEncoder {
         }));
     }
 
-    /// Returns `(exponent, data)` for every recovery slice.
-    pub fn finish(mut self) -> Vec<(u32, Vec<u8>)> {
+    /// Returns every output, `slice_size` bytes each.
+    fn finish(mut self) -> Vec<Vec<u8>> {
         self.flush();
         self.wait();
-        let count = self.exponents.len();
+        let count = self.coefficients.outputs();
         let outputs = self.outputs.take().unwrap_or_default();
         let mut slices: Vec<Vec<u8>> = (0..count)
             .map(|_| Vec::with_capacity(self.chunks * 2 * WORDS))
@@ -381,14 +399,88 @@ impl RecoveryEncoder {
                 slice.extend(chunk.iter().flat_map(|w| w.to_le_bytes()));
             }
         }
-        std::mem::take(&mut self.exponents)
-            .into_iter()
-            .zip(slices)
-            .map(|(e, mut bytes)| {
-                bytes.truncate(self.slice_size);
-                (e, bytes)
-            })
-            .collect()
+        for slice in &mut slices {
+            slice.truncate(self.slice_size);
+        }
+        slices
+    }
+}
+
+/// Accumulates recovery slices while input slices are fed to it.
+///
+/// Inputs are buffered and processed in batches by several threads. While one batch
+/// is being encoded in the background, the caller can already read and hash the
+/// next one. The result is identical to [`crate::recovery::ReferenceEncoder`].
+#[derive(Debug)]
+pub struct RecoveryEncoder(Engine);
+
+impl RecoveryEncoder {
+    /// Prepares an encoder for `input_slices` input slices of `slice_size` bytes,
+    /// producing one recovery slice per exponent. Uses one thread per physical core.
+    ///
+    /// Memory use is about `exponents.len() * slice_size` bytes for the outputs, plus
+    /// up to 2 x 32 MiB of buffered input.
+    pub fn new(slice_size: usize, input_slices: usize, exponents: Vec<u32>) -> Self {
+        let threads = crate::cpus::default_threads();
+        Self::with_threads(slice_size, input_slices, exponents, threads)
+    }
+
+    /// Like [`RecoveryEncoder::new`], with an explicit thread count (at least 1).
+    pub fn with_threads(
+        slice_size: usize,
+        input_slices: usize,
+        exponents: Vec<u32>,
+        threads: usize,
+    ) -> Self {
+        let coefficients = Coefficients::Powers {
+            constant_logs: input_constant_logs(input_slices),
+            exponents,
+        };
+        Self(Engine::new(slice_size, coefficients, threads))
+    }
+
+    /// Adds input slice number `index` (global, in Main file order). `data` may be
+    /// shorter than the slice size (the last slice of a file): the rest counts as
+    /// zeros. Slices can be added in any order. Indices out of range are ignored.
+    pub fn add_input_slice(&mut self, index: usize, data: &[u8]) {
+        self.0.add_input_slice(index, data);
+    }
+
+    /// Returns `(exponent, data)` for every recovery slice.
+    pub fn finish(mut self) -> Vec<(u32, Vec<u8>)> {
+        let exponents = match &mut self.0.coefficients {
+            Coefficients::Powers { exponents, .. } => exponents.clone(),
+            Coefficients::Matrix { .. } => Vec::new(),
+        };
+        exponents.into_iter().zip(self.0.finish()).collect()
+    }
+}
+
+/// Computes arbitrary linear combinations of slices: output `o` is
+/// `sum_i rows[i][o] * input_i`. Repair uses it to apply the inverted matrix.
+#[derive(Debug)]
+pub(crate) struct SliceCombiner(Engine);
+
+impl SliceCombiner {
+    /// `rows[i]` holds the factors of input `i` in each of the `outputs` outputs.
+    pub(crate) fn new(
+        slice_size: usize,
+        rows: Vec<Vec<u16>>,
+        outputs: usize,
+        threads: usize,
+    ) -> Self {
+        let coefficients = Coefficients::Matrix { rows, outputs };
+        Self(Engine::new(slice_size, coefficients, threads))
+    }
+
+    /// Adds input `index`; shorter data counts as zero-padded.
+    pub(crate) fn add_input_slice(&mut self, index: usize, data: &[u8]) {
+        self.0.add_input_slice(index, data);
+    }
+
+    /// Returns every output.
+    pub(crate) fn finish(self) -> Vec<Vec<u8>> {
+        self.0.finish()
     }
 }
 
@@ -415,7 +507,7 @@ mod tests {
         let mut fast =
             RecoveryEncoder::with_threads(slice_size, lengths.len(), exponents.clone(), threads);
         // A small batch limit exercises the multi-batch path.
-        fast.batch_limit = 3;
+        fast.0.batch_limit = 3;
         let mut slow = ReferenceEncoder::new(slice_size, lengths.len(), exponents);
         for (i, &len) in lengths.iter().enumerate() {
             let data = pseudo_random(len, i as u64 + 1);
