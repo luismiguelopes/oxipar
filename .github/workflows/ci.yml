@@ -113,13 +113,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Toolchain and par2cmdline
+      - name: Toolchain
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          sudo apt-get update
-          sudo apt-get install -y par2
-          par2 --version | head -n 1
+      # The differential tests compare with par2cmdline 2.0.0: distribution
+      # packages are older and parse some options differently. Built from the
+      # v2.0.0 tag, checked against its commit.
+      - name: par2cmdline 2.0.0
+        env:
+          PAR2_COMMIT: 747d1a441cf7ded97bd26ab9db06cb0909f8f2d8
+        run: |
+          git -c advice.detachedHead=false clone -q --depth 1 --branch v2.0.0 \
+            https://github.com/Parchive/par2cmdline "$RUNNER_TEMP/par2cmdline"
+          cd "$RUNNER_TEMP/par2cmdline"
+          test "$(git rev-parse HEAD)" = "$PAR2_COMMIT"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(nproc)"
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp build/par2 "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: par2 --version | head -n 1
       - name: Tests against par2cmdline
         run: cargo test --workspace --release --locked
       - name: Random differential tests
