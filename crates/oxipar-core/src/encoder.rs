@@ -182,6 +182,18 @@ pub(crate) fn encode_chunks_generic(
     }
 }
 
+/// Length of the byte range of every slice processed in one pass, so that `slices`
+/// slices of that length fit in `budget` bytes: the whole slice when they do, else
+/// a multiple of the chunk size (at least one chunk).
+pub(crate) fn pass_len(slice_len: usize, slices: usize, budget: u64) -> usize {
+    let chunk = 2 * WORDS;
+    if slices == 0 || (slices as u64).saturating_mul(slice_len as u64) <= budget {
+        return slice_len;
+    }
+    let per_slice = usize::try_from(budget / slices as u64).unwrap_or(usize::MAX);
+    (per_slice / chunk * chunk).clamp(chunk, slice_len)
+}
+
 /// Runs the fastest kernel build on chunk-major data: for every chunk position,
 /// `outputs[o] ^= sum_i factors[i][o] * inputs[i]` (see [`encode_chunks_generic`]).
 pub(crate) fn kernel(outputs: &mut [u16], inputs: &[u16], stride: usize, factors: &[Vec<u16>]) {
@@ -565,6 +577,15 @@ mod tests {
             assert_eq!(generic, dispatched, "count {count}");
             assert_ne!(generic, start);
         }
+    }
+
+    #[test]
+    fn pass_lengths() {
+        assert_eq!(pass_len(1000, 10, 10_000), 1000);
+        assert_eq!(pass_len(1000, 0, 0), 1000);
+        assert_eq!(pass_len(100_000, 10, 500_000), 49_920);
+        assert_eq!(pass_len(100_000, 10, 1), 256);
+        assert_eq!(pass_len(300, 10, 2_600), 256);
     }
 
     #[test]

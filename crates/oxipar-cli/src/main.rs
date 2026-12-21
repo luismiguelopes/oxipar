@@ -2,14 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::io::BufRead;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use oxipar_core::{
     CreateError, CreateOptions, FileStatus, IssueKind, LoadResult, Outcome, PacketDefect,
     RecoverySet, Redundancy, RepairAction, RepairError, RepairOptions, Slicing, VerifyOptions,
-    VerifyReport, VolumeScheme, create_set, discover_volumes, load_files, repair_set, verify_set,
+    VerifyReport, VolumeScheme, collect_inputs, create_set, discover_volumes, load_files,
+    repair_set, verify_set,
 };
 
 /// Exit codes, the same as par2cmdline's.
@@ -34,11 +37,80 @@ mod exit {
 #[command(
     name = "oxipar",
     version,
-    about = "Create, verify and repair PAR2 files"
+    about = "Create, verify and repair PAR2 files",
+    after_help = "File arguments may be given as @FILE, a text file with one path per line, \
+                  or a bare @ to read the list from standard input."
 )]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Options shared by every command that reads or writes a set.
+#[derive(Debug, Args)]
+struct Common {
+    /// Directory the stored file names are relative to (default: the directory of
+    /// the .par2 file).
+    #[arg(short = 'B', long = "basepath", visible_alias = "base-path")]
+    base_path: Option<PathBuf>,
+    /// Threads (default: one per physical core to compute, one per logical CPU to
+    /// verify).
+    #[arg(short = 't', long)]
+    threads: Option<usize>,
+    /// Memory for recovery data, in MiB (default: half of the physical memory).
+    /// When it does not fit, the work is done in several passes.
+    #[arg(short = 'm', long)]
+    memory: Option<u64>,
+    /// Less output: -q prints only the conclusion, -q -q nothing.
+    #[arg(short = 'q', long, action = ArgAction::Count)]
+    quiet: u8,
+    /// More output: timings and details.
+    #[arg(short = 'v', long, action = ArgAction::Count)]
+    verbose: u8,
+}
+
+impl Common {
+    fn memory_limit(&self) -> Option<u64> {
+        self.memory.map(|mib| mib.saturating_mul(1 << 20))
+    }
+}
+
+/// Options shared by `verify` and `repair`.
+#[derive(Debug, Args)]
+struct CheckArgs {
+    #[command(flatten)]
+    common: Common,
+    /// The .par2 file; all the arguments are then extra files.
+    #[arg(short = 'a', long)]
+    archive: Option<PathBuf>,
+    /// When no damage remains, delete the PAR2 files (and, for repair, the backups
+    /// it made).
+    #[arg(short = 'p', long)]
+    purge: bool,
+    /// Use extra files only when they are a whole copy of a file of the set (to
+    /// fix renamed files quickly).
+    #[arg(short = 'O', long = "rename-only")]
+    rename_only: bool,
+    /// Also check the MD5 of every whole file.
+    #[arg(long = "full-hash")]
+    full_hash: bool,
+    /// The .par2 file (its recovery volumes `.volXX+YY.par2` are loaded too), then
+    /// other files to search for data, such as renamed copies.
+    #[arg(required_unless_present = "archive")]
+    args: Vec<PathBuf>,
+}
+
+impl CheckArgs {
+    /// The .par2 file and the extra files.
+    fn files(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        let mut args = self.args.clone();
+        let par2 = match &self.archive {
+            Some(a) => a.clone(),
+            None if args.is_empty() => return Err("no .par2 file given".into()),
+            None => args.remove(0),
+        };
+        Ok((par2, expand_lists(args)?))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -48,12 +120,19 @@ enum Command {
     /// Stored names are relative to the base path, which defaults to the output
     /// file's directory. Empty files are skipped, as par2cmdline does.
     Create {
+        #[command(flatten)]
+        common: Common,
         /// Slice size in bytes (a multiple of 4).
-        #[arg(short = 's', long = "slice-size", conflicts_with = "slice_count")]
+        #[arg(
+            short = 's',
+            long = "slice-size",
+            visible_alias = "block-size",
+            conflicts_with = "slice_count"
+        )]
         slice_size: Option<u64>,
         /// Target number of input slices; the slice size is chosen to fit. Without
         /// -s or -b, the size is total/2000 rounded up to a multiple of 4.
-        #[arg(short = 'b', long = "slice-count")]
+        #[arg(short = 'b', long = "slice-count", visible_alias = "block-count")]
         slice_count: Option<u64>,
         /// Redundancy, as a percentage of the input slices.
         #[arg(
@@ -64,45 +143,51 @@ enum Command {
         )]
         redundancy: u32,
         /// Exact number of recovery slices (0 writes only the index file).
-        #[arg(short = 'c', long = "recovery-count")]
+        #[arg(
+            short = 'c',
+            long = "recovery-count",
+            visible_alias = "recovery-blocks"
+        )]
         recovery_count: Option<u32>,
+        /// Exponent of the first recovery slice, to add volumes to an existing set.
+        #[arg(
+            short = 'f',
+            long = "first-recovery-slice",
+            visible_alias = "first-recovery-block",
+            default_value_t = 0
+        )]
+        first: u32,
         /// Number of recovery files; implies equal-sized files.
-        #[arg(short = 'n', long = "recovery-files")]
+        #[arg(short = 'n', long = "recovery-files", conflicts_with = "limit")]
         recovery_files: Option<u32>,
         /// Make the recovery files (nearly) equal in size instead of doubling.
-        #[arg(short = 'u', long)]
+        #[arg(short = 'u', long, conflicts_with = "limit")]
         uniform: bool,
-        /// Threads for the recovery computation (default: one per physical core).
-        #[arg(short = 't', long)]
-        threads: Option<usize>,
-        /// Directory the stored file names are relative to.
-        #[arg(short = 'B', long = "base-path")]
-        base_path: Option<PathBuf>,
-        /// The .par2 file to create (".par2" is appended if missing).
-        output: PathBuf,
-        /// The files to protect.
+        /// Let recovery files double in size, but none hold more slices than the
+        /// largest input file.
+        #[arg(short = 'l', long)]
+        limit: bool,
+        /// Include the files in directories given, recursively.
+        #[arg(short = 'R', long = "recurse")]
+        recurse: bool,
+        /// Follow symbolic links to files (links to directories are never followed).
+        #[arg(short = 'L', long = "follow-symlinks")]
+        follow_symlinks: bool,
+        /// The .par2 file to create; all the arguments are then files to protect.
+        #[arg(short = 'a', long)]
+        archive: Option<PathBuf>,
+        /// The .par2 file to create (".par2" is appended if missing), then the files
+        /// to protect.
         #[arg(required = true)]
-        files: Vec<PathBuf>,
+        args: Vec<PathBuf>,
     },
     /// Verify the files protected by a PAR2 set.
     ///
     /// Exit code: 0 all files correct, 1 repair possible, 2 repair not possible,
     /// 3 invalid arguments, 4 critical packets missing.
     Verify {
-        /// Directory the stored file names are relative to (default: the directory of
-        /// the .par2 file).
-        #[arg(short = 'B', long = "base-path")]
-        base_path: Option<PathBuf>,
-        /// Threads used to read and check files (default: one per logical CPU).
-        #[arg(short = 't', long)]
-        threads: Option<usize>,
-        /// Print only the conclusion.
-        #[arg(short = 'q', long)]
-        quiet: bool,
-        /// The .par2 file. Its recovery volumes (`.volXX+YY.par2`) are loaded too.
-        file: PathBuf,
-        /// Other files to search for data, such as renamed copies.
-        extra: Vec<PathBuf>,
+        #[command(flatten)]
+        check: CheckArgs,
     },
     /// Repair the files protected by a PAR2 set.
     ///
@@ -111,22 +196,11 @@ enum Command {
     /// repair, 2 repair not possible, 3 invalid arguments, 4 critical packets
     /// missing, 5 repair failed, 6 I/O error.
     Repair {
-        /// Directory the stored file names are relative to (default: the directory of
-        /// the .par2 file).
-        #[arg(short = 'B', long = "base-path")]
-        base_path: Option<PathBuf>,
-        /// Threads (default: one per logical CPU to verify, one per physical core
-        /// to compute).
-        #[arg(short = 't', long)]
-        threads: Option<usize>,
-        /// Print only the conclusion.
-        #[arg(short = 'q', long)]
-        quiet: bool,
-        /// The .par2 file. Its recovery volumes (`.volXX+YY.par2`) are loaded too.
-        file: PathBuf,
-        /// Other files to search for data, such as renamed copies. A whole copy of
-        /// a file of the set is moved into place.
-        extra: Vec<PathBuf>,
+        #[command(flatten)]
+        check: CheckArgs,
+        /// Replace damaged files without keeping a backup.
+        #[arg(short = 'i', long = "in-place")]
+        in_place: bool,
     },
     /// Show the contents of a PAR2 set.
     Inspect {
@@ -154,16 +228,19 @@ fn main() -> ExitCode {
     };
     match cli.command {
         Command::Create {
+            common,
             slice_size,
             slice_count,
             redundancy,
             recovery_count,
+            first,
             recovery_files,
             uniform,
-            threads,
-            base_path,
-            output,
-            files,
+            limit,
+            recurse,
+            follow_symlinks,
+            archive,
+            args,
         } => {
             let options = CreateOptions {
                 slicing: match slice_size {
@@ -174,31 +251,35 @@ fn main() -> ExitCode {
                     Some(count) => Redundancy::Count(count),
                     None => Redundancy::Percent(redundancy),
                 },
-                scheme: if uniform || recovery_files.is_some() {
+                scheme: if limit {
+                    VolumeScheme::Limited
+                } else if uniform || recovery_files.is_some() {
                     VolumeScheme::Uniform(recovery_files)
                 } else {
                     VolumeScheme::Variable
                 },
-                base_path,
+                base_path: common.base_path.clone(),
                 creator: None,
-                threads,
+                threads: common.threads,
+                first_exponent: first,
+                memory_limit: common.memory_limit(),
             };
-            create(output, &files, &options)
+            let mut args = args;
+            let output = match archive {
+                Some(a) => a,
+                None => args.remove(0),
+            };
+            let files = match expand_lists(args) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(exit::INVALID_ARGUMENTS);
+                }
+            };
+            create(output, &files, recurse, follow_symlinks, &options, &common)
         }
-        Command::Verify {
-            base_path,
-            threads,
-            quiet,
-            file,
-            extra,
-        } => verify(file, extra, base_path, threads, quiet),
-        Command::Repair {
-            base_path,
-            threads,
-            quiet,
-            file,
-            extra,
-        } => repair(file, extra, base_path, threads, quiet),
+        Command::Verify { check } => verify(&check),
+        Command::Repair { check, in_place } => repair(&check, in_place),
         Command::Inspect {
             file,
             extra,
@@ -207,7 +288,47 @@ fn main() -> ExitCode {
     }
 }
 
-fn create(mut output: PathBuf, files: &[PathBuf], options: &CreateOptions) -> ExitCode {
+/// Replaces every `@FILE` argument by the paths listed in FILE, one per line, and
+/// a bare `@` by the paths read from standard input.
+fn expand_lists(args: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for arg in args {
+        let Some(list) = arg.to_str().and_then(|a| a.strip_prefix('@')) else {
+            out.push(arg);
+            continue;
+        };
+        let lines: Vec<String> = if list.is_empty() {
+            std::io::stdin()
+                .lock()
+                .lines()
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("standard input: {e}"))?
+        } else {
+            std::fs::read_to_string(list)
+                .map_err(|e| format!("{list}: {e}"))?
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        out.extend(
+            lines
+                .iter()
+                .map(|l| l.trim_end_matches('\r'))
+                .filter(|l| !l.trim().is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    Ok(out)
+}
+
+fn create(
+    mut output: PathBuf,
+    args: &[PathBuf],
+    recurse: bool,
+    follow_symlinks: bool,
+    options: &CreateOptions,
+    common: &Common,
+) -> ExitCode {
     let has_ext = output
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
@@ -216,10 +337,28 @@ fn create(mut output: PathBuf, files: &[PathBuf], options: &CreateOptions) -> Ex
         name.push(".par2");
         output = PathBuf::from(name);
     }
-    match create_set(&output, files, options) {
+    let inputs = match collect_inputs(args, recurse, follow_symlinks) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(exit::IO_ERROR);
+        }
+    };
+    if common.quiet < 2 {
+        for (path, reason) in &inputs.skipped {
+            eprintln!("warning: skipping {}: {reason}", path.display());
+        }
+    }
+    let started = Instant::now();
+    match create_set(&output, &inputs.files, options) {
         Ok(report) => {
-            for path in &report.skipped_empty {
-                eprintln!("warning: skipping empty file {}", path.display());
+            if common.quiet < 2 {
+                for path in &report.skipped_empty {
+                    eprintln!("warning: skipping empty file {}", path.display());
+                }
+            }
+            if common.quiet > 0 {
+                return ExitCode::SUCCESS;
             }
             let set = &report.set;
             println!("Recovery set ID: {}", set.set_id);
@@ -235,6 +374,9 @@ fn create(mut output: PathBuf, files: &[PathBuf], options: &CreateOptions) -> Ex
             for (path, _) in &report.volumes {
                 println!("  {}", path.display());
             }
+            if common.verbose > 0 {
+                println!("Time:            {:.2} s", started.elapsed().as_secs_f64());
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -247,16 +389,16 @@ fn create(mut output: PathBuf, files: &[PathBuf], options: &CreateOptions) -> Ex
     }
 }
 
-/// Loads the set and verifies its files, printing the verification unless `quiet`.
-/// Returns the exit code to stop with when there is nothing more to do.
-fn load_and_verify(
-    file: &Path,
-    extra: Vec<PathBuf>,
-    base_path: Option<PathBuf>,
-    threads: Option<usize>,
-    quiet: bool,
-) -> Result<(LoadResult, VerifyReport), ExitCode> {
-    let loaded = collect_paths(file.to_path_buf(), Vec::new(), false).and_then(|p| load_files(&p));
+/// Loads the set and verifies its files, printing the verification at the normal
+/// output level. Returns the exit code to stop with when there is nothing more to do.
+fn load_and_verify(check: &CheckArgs) -> Result<(LoadResult, VerifyReport), ExitCode> {
+    let common = &check.common;
+    let (file, extra) = check.files().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(exit::INVALID_ARGUMENTS)
+    })?;
+    let started = Instant::now();
+    let loaded = collect_paths(file.clone(), Vec::new(), false).and_then(|p| load_files(&p));
     let result = match loaded {
         Ok(r) => r,
         Err(e) => {
@@ -268,7 +410,7 @@ fn load_and_verify(
         eprintln!("error: no PAR2 packets found");
         return Err(ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA));
     };
-    let base_dir = base_path.unwrap_or_else(|| {
+    let base_dir = common.base_path.clone().unwrap_or_else(|| {
         file.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), PathBuf::from)
@@ -276,7 +418,9 @@ fn load_and_verify(
     let options = VerifyOptions {
         base_dir,
         extra_files: extra,
-        threads,
+        threads: common.threads,
+        full_hash: check.full_hash,
+        whole_extras_only: check.rename_only,
     };
     let report = match verify_set(set, &options) {
         Ok(r) => r,
@@ -285,13 +429,26 @@ fn load_and_verify(
             return Err(ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA));
         }
     };
-    if !quiet {
+    if common.quiet == 0 {
         println!(
             "Loaded {} file(s), {} damaged packet(s) skipped.",
             result.sources.len(),
             result.issues.len()
         );
+        if common.verbose > 0 {
+            for issue in &result.issues {
+                println!(
+                    "  {} @ {:#x}: {}",
+                    result.source_name(issue.source),
+                    issue.offset,
+                    issue.kind
+                );
+            }
+        }
         print_verify(&report);
+        if common.verbose > 0 {
+            println!("Verified in {:.2} s.", started.elapsed().as_secs_f64());
+        }
     }
     Ok((result, report))
 }
@@ -305,45 +462,56 @@ fn outcome_code(outcome: Outcome) -> u8 {
     }
 }
 
-fn verify(
-    file: PathBuf,
-    extra: Vec<PathBuf>,
-    base_path: Option<PathBuf>,
-    threads: Option<usize>,
-    quiet: bool,
-) -> ExitCode {
-    let (_, report) = match load_and_verify(&file, extra, base_path, threads, quiet) {
+fn verify(check: &CheckArgs) -> ExitCode {
+    let (result, report) = match load_and_verify(check) {
         Ok(r) => r,
         Err(code) => return code,
     };
     let outcome = report.outcome();
-    print_conclusion(&report, outcome);
+    if check.common.quiet < 2 {
+        print_conclusion(&report, outcome);
+    }
+    if check.purge && outcome == Outcome::AllCorrect {
+        if let Err(code) = purge(&result, &[], check.common.quiet) {
+            return code;
+        }
+    }
     ExitCode::from(outcome_code(outcome))
 }
 
-fn repair(
-    file: PathBuf,
-    extra: Vec<PathBuf>,
-    base_path: Option<PathBuf>,
-    threads: Option<usize>,
-    quiet: bool,
-) -> ExitCode {
-    let (result, report) = match load_and_verify(&file, extra, base_path, threads, quiet) {
+fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
+    let common = &check.common;
+    let (result, report) = match load_and_verify(check) {
         Ok(r) => r,
         Err(code) => return code,
     };
     let outcome = report.outcome();
-    print_conclusion(&report, outcome);
+    if common.quiet < 2 {
+        print_conclusion(&report, outcome);
+    }
+    if outcome == Outcome::AllCorrect {
+        if check.purge {
+            if let Err(code) = purge(&result, &[], common.quiet) {
+                return code;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     if outcome != Outcome::RepairPossible {
         return ExitCode::from(outcome_code(outcome));
     }
     let Some(set) = result.primary_set() else {
         return ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA);
     };
-    let started = std::time::Instant::now();
-    match repair_set(&result, set, &report, &RepairOptions { threads }) {
+    let started = Instant::now();
+    let options = RepairOptions {
+        threads: common.threads,
+        memory_limit: common.memory_limit(),
+        in_place,
+    };
+    match repair_set(&result, set, &report, &options) {
         Ok(done) => {
-            if !quiet {
+            if common.quiet == 0 {
                 if done.slices_recomputed > 0 {
                     println!(
                         "Recomputed {} slice(s) from {} recovery slice(s) in {:.2} s.",
@@ -351,6 +519,9 @@ fn repair(
                         done.recovery_slices_used.len(),
                         started.elapsed().as_secs_f64()
                     );
+                }
+                if common.verbose > 0 && !done.recovery_slices_used.is_empty() {
+                    println!("Recovery exponents used: {:?}", done.recovery_slices_used);
                 }
                 for f in &done.files {
                     let action = match &f.action {
@@ -365,7 +536,16 @@ fn repair(
                     println!("  {:<40} {action}{backup}", format!("\"{}\"", f.name));
                 }
             }
-            println!("Repair complete.");
+            if common.quiet < 2 {
+                println!("Repair complete.");
+            }
+            if check.purge {
+                let backups: Vec<PathBuf> =
+                    done.files.iter().filter_map(|f| f.backup.clone()).collect();
+                if let Err(code) = purge(&result, &backups, common.quiet) {
+                    return code;
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -378,6 +558,26 @@ fn repair(
             })
         }
     }
+}
+
+/// Deletes the PAR2 files that were loaded and the given backups (`-p`).
+fn purge(result: &LoadResult, backups: &[PathBuf], quiet: u8) -> Result<(), ExitCode> {
+    let par2 = result.sources.iter().map(|s| PathBuf::from(&s.name));
+    for path in par2.chain(backups.iter().cloned()) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                if quiet == 0 {
+                    println!("Deleted \"{}\".", path.display());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("error: {}: {e}", path.display());
+                return Err(ExitCode::from(exit::IO_ERROR));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn print_verify(report: &VerifyReport) {

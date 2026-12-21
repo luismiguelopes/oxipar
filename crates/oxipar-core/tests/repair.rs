@@ -85,6 +85,7 @@ fn verify(dir: &Path, extra: &[&str]) -> VerifyReport {
         base_dir: dir.to_path_buf(),
         extra_files: extra.iter().map(|e| dir.join(e)).collect(),
         threads: Some(2),
+        ..VerifyOptions::default()
     };
     verify_set(set, &options).unwrap()
 }
@@ -93,7 +94,15 @@ fn repair(dir: &Path, extra: &[&str]) -> Result<RepairReport, RepairError> {
     let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
     let set = loaded.primary_set().unwrap();
     let report = verify(dir, extra);
-    repair_set(&loaded, set, &report, &RepairOptions { threads: Some(3) })
+    repair_set(
+        &loaded,
+        set,
+        &report,
+        &RepairOptions {
+            threads: Some(3),
+            ..RepairOptions::default()
+        },
+    )
 }
 
 /// Every protected file has its original content.
@@ -376,4 +385,48 @@ fn random_damage() {
             Outcome::InsufficientCriticalData => unreachable!(),
         }
     }
+}
+
+/// With a memory limit too small for the recomputed slices, repair runs in several
+/// passes over byte ranges and gives the same files.
+#[test]
+fn memory_limited_passes_repair_the_same() {
+    for limit in [1u64, 3000, 7 * 1024] {
+        let tmp = make_set("passes", 8);
+        let dir = tmp.path();
+        fs::remove_file(dir.join("d.bin")).unwrap(); // 3 slices, the last 1 byte long
+        corrupt(&dir.join("a.bin"), 0, 1); // slice 0
+        corrupt(&dir.join("a.bin"), 10 * 1024 + 299, 1); // the short last slice
+        corrupt(&dir.join("dir/c.txt"), 3, 1);
+        let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+        let set = loaded.primary_set().unwrap();
+        let report = verify(dir, &[]);
+        let options = RepairOptions {
+            threads: Some(2),
+            memory_limit: Some(limit),
+            ..RepairOptions::default()
+        };
+        let done = repair_set(&loaded, set, &report, &options).unwrap();
+        assert_eq!(done.slices_recomputed, 6, "limit {limit}");
+        assert_intact(dir);
+    }
+}
+
+#[test]
+fn in_place_repair_keeps_no_backup() {
+    let tmp = make_set("inplace", 6);
+    let dir = tmp.path();
+    corrupt(&dir.join("a.bin"), 10, 1);
+    fs::remove_file(dir.join("b.bin")).unwrap();
+    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let set = loaded.primary_set().unwrap();
+    let report = verify(dir, &[]);
+    let options = RepairOptions {
+        in_place: true,
+        ..RepairOptions::default()
+    };
+    let done = repair_set(&loaded, set, &report, &options).unwrap();
+    assert!(done.files.iter().all(|f| f.backup.is_none()));
+    assert!(!dir.join("a.bin.1").exists());
+    assert_intact(dir);
 }

@@ -49,6 +49,12 @@ pub struct VerifyOptions {
     pub extra_files: Vec<PathBuf>,
     /// Threads used to read and check files. Defaults to the number of logical CPUs.
     pub threads: Option<usize>,
+    /// Also require the MD5 of the whole file for a file to be complete
+    /// (par2cmdline's `--full-hash`). Slower: every file is hashed in full.
+    pub full_hash: bool,
+    /// Use extra files only when they are a whole copy of a file of the set, without
+    /// searching them for slices (par2cmdline's `-O`, rename-only).
+    pub whole_extras_only: bool,
 }
 
 /// Why a set cannot be verified at all.
@@ -476,9 +482,50 @@ fn target_path(base: &Path, name: &str) -> Result<PathBuf, &'static str> {
     crate::create::check_name(name)?;
     let mut path = base.to_path_buf();
     for part in name.split('/') {
+        // Each part must stay one plain component: on Windows, "C:x" would be a
+        // drive prefix that replaces the base directory.
+        let mut components = Path::new(part).components();
+        let plain = matches!(components.next(), Some(std::path::Component::Normal(c)) if c == part)
+            && components.next().is_none();
+        if !plain {
+            return Err("not a plain path component on this system");
+        }
+        if cfg!(windows) {
+            windows_component_problem(part)?;
+        }
         path.push(part);
     }
     Ok(path)
+}
+
+/// Why `part` cannot be a file or directory name on Windows, if it cannot: reserved
+/// characters (a `:` would also open an alternate data stream), a trailing dot or
+/// space, or a device name such as `CON` or `com1.txt`.
+fn windows_component_problem(part: &str) -> Result<(), &'static str> {
+    if part
+        .chars()
+        .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\'))
+    {
+        return Err("contains a character Windows does not allow");
+    }
+    if part.ends_with('.') || part.ends_with(' ') {
+        return Err("ends with a dot or a space, which Windows does not allow");
+    }
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if device {
+        return Err("is a reserved device name on Windows");
+    }
+    Ok(())
 }
 
 /// Builds the report entry and scanning info for one file.
@@ -737,16 +784,21 @@ fn verify_with_segments(
         .filter(|&(_, &by)| !by)
         .map(|(t, _)| t.report.length)
         .collect();
+    let target_lengths: HashSet<u64> = targets.iter().map(|t| t.report.length).collect();
     let mut work = Vec::new();
     for (input, i) in inputs.iter().enumerate() {
-        if md5_lengths.contains(&i.length) {
+        let whole_extra = options.whole_extras_only && i.own.is_none();
+        if md5_lengths.contains(&i.length)
+            || (options.full_hash && i.own.is_some())
+            || (whole_extra && target_lengths.contains(&i.length))
+        {
             work.push(Work::Md5 { input });
         }
     }
     let searchable = !ctx.full.is_empty() || !ctx.short.is_empty();
     let segment = segment_bytes.div_ceil(slice_size).max(1) * slice_size;
     for (input, i) in inputs.iter().enumerate() {
-        if !searchable || i.length == 0 {
+        if !searchable || i.length == 0 || (options.whole_extras_only && i.own.is_none()) {
             continue;
         }
         let mut start = 0;
@@ -816,6 +868,9 @@ fn verify_with_segments(
         let target = &targets[t];
         if inputs[i].length != target.report.length || errors[i].is_some() {
             return false;
+        }
+        if let Some(md5) = md5s[i] {
+            return md5 == target.md5;
         }
         if by_slices[t] {
             let Some(first) = target.first_slice else {
@@ -968,6 +1023,19 @@ mod tests {
             "./a",
         ] {
             assert!(target_path(base, bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn windows_names_are_checked() {
+        for ok in ["a.txt", "notes", "cone.d", "COM0", "LPT", "x y", ".hidden"] {
+            assert_eq!(windows_component_problem(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "C:evil", "a:stream", "a<b", "a?", "a*", "q\"", "trail.", "trail ", "CON", "nul.txt",
+            "com1", "Lpt9.log", "tab\t",
+        ] {
+            assert!(windows_component_problem(bad).is_err(), "{bad:?} accepted");
         }
     }
 

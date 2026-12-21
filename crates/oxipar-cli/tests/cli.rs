@@ -256,3 +256,204 @@ fn verify_exit_codes_follow_par2cmdline() {
     let bad = oxipar(dir, &["verify"]);
     assert_eq!(bad.status.code(), Some(3));
 }
+
+// ---------------------------------------------------------------------------
+// Phase 8 options
+// ---------------------------------------------------------------------------
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn recursion_archive_and_list_files() {
+    let tmp = TempDir::with_basic_inputs("recurse");
+    let dir = tmp.path();
+    // Without -R the directory is skipped (with a warning) and nothing is left.
+    let out = oxipar(dir, &["create", "s0.par2", "sub"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    // -R with -a: every argument is an input.
+    let out = oxipar(dir, &["create", "-R", "-q", "-a", "s1", "sub", "small.txt"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).is_empty());
+    let out = oxipar(dir, &["verify", "s1.par2"]);
+    assert!(stdout(&out).contains("sub/notes.txt"), "{}", stdout(&out));
+    // A list file, and a list on standard input.
+    std::fs::write(dir.join("list.txt"), "random.bin\r\n\nsub/notes.txt\n").unwrap();
+    let out = oxipar(dir, &["create", "s2.par2", "@list.txt"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&oxipar(dir, &["verify", "s2.par2"]));
+    assert!(listed.contains("random.bin") && listed.contains("sub/notes.txt"));
+    let mut child = Command::new(BIN)
+        .current_dir(dir)
+        .args(["create", "-q", "-q", "s3.par2", "@"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"small.txt\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(stdout(&oxipar(dir, &["verify", "s3.par2"])).contains("small.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_need_follow() {
+    let tmp = TempDir::with_basic_inputs("symlink");
+    let dir = tmp.path();
+    std::os::unix::fs::symlink(dir.join("small.txt"), dir.join("sub/link.txt")).unwrap();
+    let out = oxipar(dir, &["create", "-R", "a.par2", "sub"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("link.txt"));
+    assert!(!stdout(&oxipar(dir, &["verify", "a.par2"])).contains("link.txt"));
+    let out = oxipar(dir, &["create", "-R", "-L", "b.par2", "sub"]);
+    assert!(out.status.success());
+    assert!(stdout(&oxipar(dir, &["verify", "b.par2"])).contains("link.txt"));
+}
+
+#[test]
+fn quiet_levels() {
+    let tmp = TempDir::with_basic_inputs("quiet");
+    let dir = tmp.path();
+    assert!(
+        oxipar(dir, &["create", "s.par2", "random.bin"])
+            .status
+            .success()
+    );
+    let one = stdout(&oxipar(dir, &["verify", "-q", "s.par2"]));
+    assert_eq!(one.lines().count(), 1, "{one}");
+    assert!(stdout(&oxipar(dir, &["verify", "-q", "-q", "s.par2"])).is_empty());
+    let verbose = stdout(&oxipar(dir, &["verify", "-v", "s.par2"]));
+    assert!(verbose.contains("Verified in"), "{verbose}");
+}
+
+#[test]
+fn purge_after_repair_and_verify() {
+    let tmp = TempDir::with_basic_inputs("purge");
+    let dir = tmp.path();
+    assert!(
+        oxipar(dir, &["create", "-r", "50", "s.par2", "random.bin"])
+            .status
+            .success()
+    );
+    std::fs::write(dir.join("random.bin.1"), b"an older backup").unwrap();
+    let mut data = std::fs::read(dir.join("random.bin")).unwrap();
+    data[100] ^= 1;
+    std::fs::write(dir.join("random.bin"), data).unwrap();
+    let out = oxipar(dir, &["repair", "-p", "s.par2"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    // The PAR2 files and the backup made by this repair are gone; the older one stays.
+    assert_eq!(
+        names_in(dir),
+        ["random.bin", "random.bin.1", "small.txt", "sub"]
+    );
+    assert_eq!(
+        std::fs::read(dir.join("random.bin.1")).unwrap(),
+        b"an older backup"
+    );
+
+    assert!(
+        oxipar(dir, &["create", "t.par2", "small.txt"])
+            .status
+            .success()
+    );
+    assert!(oxipar(dir, &["verify", "-p", "t.par2"]).status.success());
+    assert!(!names_in(dir).iter().any(|n| n.ends_with(".par2")));
+}
+
+#[test]
+fn purge_keeps_everything_when_repair_is_impossible() {
+    let tmp = TempDir::with_basic_inputs("nopurge");
+    let dir = tmp.path();
+    assert!(
+        oxipar(dir, &["create", "-c", "1", "s.par2", "random.bin"])
+            .status
+            .success()
+    );
+    std::fs::remove_file(dir.join("random.bin")).unwrap();
+    let before = names_in(dir);
+    let out = oxipar(dir, &["repair", "-p", "s.par2"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(names_in(dir), before);
+}
+
+#[test]
+fn in_place_rename_only_and_full_hash() {
+    let tmp = TempDir::with_basic_inputs("inplace");
+    let dir = tmp.path();
+    assert!(
+        oxipar(
+            dir,
+            &["create", "-r", "50", "s.par2", "random.bin", "small.txt"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        oxipar(dir, &["verify", "--full-hash", "s.par2"])
+            .status
+            .success()
+    );
+    let mut data = std::fs::read(dir.join("random.bin")).unwrap();
+    data[7] ^= 1;
+    std::fs::write(dir.join("random.bin"), data).unwrap();
+    let out = oxipar(dir, &["repair", "-i", "s.par2"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(!dir.join("random.bin.1").exists());
+    assert!(oxipar(dir, &["verify", "s.par2"]).status.success());
+
+    // Rename-only: a whole copy is used, a partial one is not searched.
+    std::fs::rename(dir.join("small.txt"), dir.join("moved.txt")).unwrap();
+    let out = oxipar(dir, &["repair", "-O", "s.par2", "moved.txt"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(dir.join("small.txt").exists() && !dir.join("moved.txt").exists());
+}
+
+#[test]
+fn memory_limit_gives_the_same_files() {
+    let tmp = TempDir::with_basic_inputs("memory");
+    let dir = tmp.path();
+    // About 1.5 MiB of recovery data: two passes with -m 1.
+    let big: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(dir.join("big.bin"), &big).unwrap();
+    for (name, extra) in [("a", None), ("b", Some("1"))] {
+        let par2 = format!("{name}.par2");
+        let mut args = vec!["create", "-q", "-s", "65536", "-r", "50"];
+        if let Some(m) = extra {
+            args.extend(["-m", m]);
+        }
+        args.extend([par2.as_str(), "big.bin"]);
+        assert!(oxipar(dir, &args).status.success());
+    }
+    for (a, b) in names_in(dir)
+        .iter()
+        .filter(|n| n.starts_with("a.") && n.ends_with(".par2"))
+        .map(|n| (n.clone(), format!("b{}", &n[1..])))
+    {
+        assert!(
+            std::fs::read(dir.join(&a)).unwrap() == std::fs::read(dir.join(&b)).unwrap(),
+            "{a} and {b} differ"
+        );
+    }
+    // 20 of the 23 recovery slices are needed: more than fits in 1 MiB at once.
+    let mut damaged = big.clone();
+    for slice in 0..20 {
+        damaged[slice * 65536 + 9] ^= 0xFF;
+    }
+    std::fs::write(dir.join("big.bin"), &damaged).unwrap();
+    let out = oxipar(dir, &["repair", "-m", "1", "b.par2"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(std::fs::read(dir.join("big.bin")).unwrap() == big);
+}

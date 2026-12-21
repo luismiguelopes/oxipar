@@ -243,6 +243,8 @@ fn existing_volume_blocks_creation_and_nothing_is_written() {
         base_path: Some(fixture("basic")),
         creator: None,
         threads: None,
+        first_exponent: 0,
+        memory_limit: None,
     };
     let err = create_set(
         &tmp.path().join("s.par2"),
@@ -269,4 +271,62 @@ fn unicode_names_match_par2cmdline() {
             ..CreateOptions::default()
         },
     );
+}
+
+/// With a memory limit too small for the recovery data, it is computed in several
+/// passes; every file written must be identical to the single-pass result.
+#[test]
+fn memory_limited_passes_give_identical_files() {
+    let tmp = TempDir::new("passes");
+    let dir = tmp.path();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut bytes = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    };
+    let inputs: Vec<PathBuf> = [5000usize, 1, 2048, 777, 10_240]
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            let path = dir.join(format!("in{i}.bin"));
+            std::fs::write(&path, bytes(n)).unwrap();
+            path
+        })
+        .collect();
+    let make = |name: &str, limit: Option<u64>| {
+        let options = CreateOptions {
+            slicing: Slicing::Size(1028),
+            redundancy: Redundancy::Count(7),
+            creator: Some("test".into()),
+            memory_limit: limit,
+            ..CreateOptions::default()
+        };
+        create_set(&dir.join(format!("{name}.par2")), &inputs, &options).unwrap()
+    };
+    let reference = make("one", None);
+    // 1 byte: one chunk (256 bytes) per pass, 5 passes with a short last one.
+    for (name, limit) in [("tiny", 1u64), ("mid", 7 * 600), ("almost", 7 * 1027)] {
+        let report = make(name, Some(limit));
+        assert_eq!(report.volumes.len(), reference.volumes.len());
+        let pairs = std::iter::once((&reference.index_path, &report.index_path)).chain(
+            reference
+                .volumes
+                .iter()
+                .zip(&report.volumes)
+                .map(|((a, _), (b, _))| (a, b)),
+        );
+        for (a, b) in pairs {
+            assert!(
+                std::fs::read(a).unwrap() == std::fs::read(b).unwrap(),
+                "{name}: {} differs",
+                b.display()
+            );
+        }
+    }
 }

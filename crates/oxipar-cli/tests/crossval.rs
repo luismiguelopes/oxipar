@@ -7,8 +7,9 @@
 //! - Repair: the damage scenarios are repaired by `oxipar repair` too, on a copy, and
 //!   oxipar repairs sets created by par2cmdline.
 //! - Differential tests (ignored by default, they are slow): random files and
-//!   options, where oxipar's output must be byte-identical to par2cmdline's except
-//!   for the Creator packet; and random damage, where both must verify alike and,
+//!   options (including `-l`, `-f`, and a low memory limit for oxipar), where
+//!   oxipar's output must be byte-identical to par2cmdline's except for the Creator
+//!   packet; and random damage, where both must verify alike and,
 //!   when par2cmdline repairs, oxipar must restore every file too. Run them with:
 //!
 //!   ```sh
@@ -374,11 +375,17 @@ fn differential_random_sets() {
             1 => opts.extend(["-c".into(), rng.pick(&[0, 1, 2, 7, 31, 100]).to_string()]),
             _ => {}
         }
-        match rng.below(4) {
+        match rng.below(5) {
             0 => opts.push("-u".into()),
             1 => opts.extend(["-n".into(), rng.pick(&[1, 2, 3, 8]).to_string()]),
+            2 => opts.push("-l".into()),
             _ => {}
         }
+        if rng.below(4) == 0 {
+            opts.extend(["-f".into(), rng.pick(&[1, 5, 100, 1000]).to_string()]);
+        }
+        // oxipar only: a 1 MiB memory limit, which splits larger sets into passes.
+        let low_memory = rng.below(3) == 0;
 
         let ox = TempDir::new("diff-ox");
         let pc = TempDir::new("diff-pc");
@@ -391,13 +398,17 @@ fn differential_random_sets() {
         let mut pc_args = vec!["create", "-q", "-q", "-T1"];
         pc_args.extend(&args);
         let mut ox_args = vec!["create"];
+        if low_memory {
+            ox_args.extend(["-m", "1"]);
+        }
         ox_args.extend(&args);
         let theirs = run("par2", pc.path(), &pc_args);
         let ours = run(BIN, ox.path(), &ox_args);
         let label = format!(
-            "case {case}: {:?} {}",
+            "case {case}: {:?} {}{}",
             files.iter().map(|(n, d)| (n, d.len())).collect::<Vec<_>>(),
-            opts.join(" ")
+            opts.join(" "),
+            if low_memory { " (oxipar -m 1)" } else { "" }
         );
         if theirs.status.success() != ours.status.success() {
             failures.push(format!("{label}: exit status differs\n{}", text(&ours)));

@@ -84,6 +84,7 @@ fn verify(dir: &Path, extra: &[&str]) -> VerifyReport {
         base_dir: dir.to_path_buf(),
         extra_files: extra.iter().map(|e| dir.join(e)).collect(),
         threads: Some(2),
+        ..VerifyOptions::default()
     };
     let report = verify_set(set, &options).unwrap();
     check_locations(&report);
@@ -259,4 +260,35 @@ fn slices_of_one_file_found_in_another() {
     assert_eq!(*status(&report, "b.bin"), FileStatus::Missing);
     assert_eq!(report.missing_slices(), 0);
     assert_eq!(report.outcome(), Outcome::RepairPossible);
+}
+
+#[test]
+fn full_hash_and_rename_only() {
+    let tmp = make_set("fullhash");
+    let dir = tmp.path();
+    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let set = loaded.primary_set().unwrap();
+    let run = |extra: &[&str], full_hash: bool, whole_extras_only: bool| {
+        let options = VerifyOptions {
+            base_dir: dir.to_path_buf(),
+            extra_files: extra.iter().map(|e| dir.join(e)).collect(),
+            threads: Some(2),
+            full_hash,
+            whole_extras_only,
+        };
+        verify_set(set, &options).unwrap()
+    };
+    assert_eq!(run(&[], true, false).outcome(), Outcome::AllCorrect);
+
+    // A renamed copy is used either way; a partial copy only without rename-only.
+    std::fs::rename(dir.join("a.bin"), dir.join("moved")).unwrap();
+    let b = std::fs::read(dir.join("b.bin")).unwrap();
+    std::fs::write(dir.join("partial"), &b[..2048]).unwrap();
+    std::fs::remove_file(dir.join("b.bin")).unwrap();
+    let all = run(&["moved", "partial"], false, false);
+    let whole = run(&["moved", "partial"], false, true);
+    assert_eq!(all.extras[1].slices_found, 2);
+    assert_eq!(whole.extras[1].slices_found, 0);
+    assert!(whole.extras[0].matches.is_some());
+    assert_eq!(all.available_slices(), whole.available_slices() + 2);
 }

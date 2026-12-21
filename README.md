@@ -9,7 +9,7 @@ oxipar aims to fill.
 
 ## Status
 
-**Creation, verification and repair are done; publication comes next.** `oxipar create` writes
+**Creation, verification and repair are complete; publication comes next.** `oxipar create` writes
 the index `.par2` and the recovery volumes. par2cmdline verifies and repairs with
 them, and for the same input and options the files are byte-identical to
 par2cmdline's (except for the Creator packet). Creation is 3-10x faster than
@@ -36,8 +36,8 @@ with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 | 5 | Multi-threading, vectorised encoder, run-time AVX2, benchmarks | done |
 | 6 | `oxipar verify` (own implementation) | done |
 | 7 | `oxipar repair` | done |
-| 8 | Memory limit, recursion, large sets, Windows/Linux testing | next |
-| 9 | Publication: crates.io, release binaries, public repository | planned |
+| 8 | Memory limit, recursion, more par2cmdline options, large sets, Linux testing | done |
+| 9 | Publication: crates.io, release binaries, public repository | next |
 | 10 | PAR3, once the specification is final | later |
 
 ## Layout
@@ -66,17 +66,45 @@ oxipar verify archive.par2 old-name.bin
 # Repair (damaged files are kept as name.1, name.2, ...)
 oxipar repair archive.par2
 
+# Protect a whole directory tree, in 1 GiB of memory at most
+oxipar create -R -m 1024 -r 10 archive.par2 photos/
+
+# The files to protect listed in a text file (one path per line), or on stdin
+oxipar create archive.par2 @files.txt
+find photos -name '*.jpg' | oxipar create archive.par2 @
+
+# Repair, then delete the PAR2 files and the backups made
+oxipar repair -p archive.par2
+
 # Show what a PAR2 set contains
 oxipar inspect archive.par2
 ```
 
-The options follow par2cmdline: `-s`/`-b` for the slice size, `-r`/`-c` for the
-amount of recovery data, `-n`/`-u` for the volume layout, `-t` for threads.
+The options follow par2cmdline (`oxipar <command> --help` lists them all):
+
+| Option | Commands | Meaning |
+|--------|----------|---------|
+| `-s`, `-b` | create | Slice size, or target number of slices |
+| `-r`, `-c` | create | Recovery data: percentage, or number of slices |
+| `-f` | create | Exponent of the first recovery slice (add volumes to a set) |
+| `-u`, `-n`, `-l` | create | Volume layout: uniform, number of files, or limited to the largest file |
+| `-R`, `-L` | create | Recurse into directories; follow symbolic links to files |
+| `-a` | all | The .par2 file, so that every argument is a data file |
+| `-B` | all | Base directory of the stored names |
+| `-m` | all | Memory for recovery data in MiB (default: half the RAM); more passes if needed |
+| `-t` | all | Threads |
+| `-q`, `-v` | all | Less (`-q`: conclusion only, `-q -q`: nothing) or more output |
+| `-p` | verify, repair | When no damage remains, delete the PAR2 files and the backups made |
+| `-O` | verify, repair | Use extra files only if they are whole copies (rename-only) |
+| `-i` | repair | Replace damaged files without a backup |
+| `--full-hash` | verify, repair | Also check the MD5 of every whole file |
+| `@FILE`, `@` | all | Read file names from FILE, or from standard input |
+
 By default, creation uses one thread per physical core and verification one per
-logical CPU. For the same files and
-options, every file oxipar writes is byte-identical to the one par2cmdline writes,
-recovery data included, except for the Creator packet. Empty files are skipped with
-a warning, as par2cmdline does.
+logical CPU. For the same files and options, every file oxipar writes is
+byte-identical to the one par2cmdline writes, recovery data included, except for
+the Creator packet, whatever the memory limit. Empty files are skipped with a
+warning, as par2cmdline does.
 
 Known differences from par2cmdline:
 
@@ -84,13 +112,19 @@ Known differences from par2cmdline:
   accepts the equivalent `-c 0`.
 - Unicode Filename packets are always written in command-line order. par2cmdline's
   order varies from run to run unless it runs with `-T1`.
+- `--redundancy-size` is not supported: in par2cmdline 2.0.0 the number of slices
+  it gives is erratic (for one input, 2048 bytes give one slice, 2184 to 3072 bytes
+  none, 3276 bytes one again).
+- `-T` (files hashed in parallel), `-N` and `-S` (data skipping) are not needed:
+  oxipar hashes in parallel on its own and always searches for slices at any offset.
 
 `verify` loads the given file and its recovery volumes, then searches every file of
 the set, and any extra file given, for slices at any offset. It reports each file
 as ok, damaged (with the number of its slices found) or missing, then the number of
 data slices available and whether repair is possible. File names are taken
 relative to the `.par2` file's directory (`-B` to change it); names that would
-leave it (absolute, or with `..`) are not followed. Exit codes are those of
+leave it (absolute, or with `..`, or on Windows a drive prefix, a `:` or a device
+name such as `CON`) are not followed. Exit codes are those of
 par2cmdline:
 
 | Code | Meaning |
@@ -121,8 +155,11 @@ Rebuilt files are written to a temporary file next to the target and checked
 against their MD5. Nothing is renamed until every file is correct, so a failed
 repair leaves the files as they were.
 
-Differences from `par2 repair`: no `-p` (purge backups and PAR2 files) and no
-memory limit (`-m`) yet; the output text is oxipar's own.
+Differences from `par2 repair`:
+
+- `-i` also recreates missing files. par2cmdline 2.0.0 fails (exit 2) when a file
+  is missing in that mode.
+- The output text is oxipar's own.
 
 `inspect` loads the given file and its recovery volumes (`name.volXX+YY.par2`).
 It prints the recovery set ID, the slice size, the files (name, size, MD5), the
@@ -136,8 +173,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo +nightly fuzz run parse_packets   # optional, needs cargo-fuzz
 
-# Slow differential tests against par2cmdline: random files and options for create,
-# random damage for verify and repair
+# Slow differential tests against par2cmdline: random files and options for create
+# (including -l, -f and a low memory limit), random damage for verify and repair
 OXIPAR_CROSSVAL_CASES=500 cargo test --release -p oxipar-cli --test crossval -- --ignored
 ```
 

@@ -20,12 +20,13 @@
 //!    and the new files moved into place. A failure before that point leaves every
 //!    file of the set untouched.
 //!
-//! Memory use is about three times `m * slice_size` bytes. A memory limit with
-//! several passes is planned.
+//! Memory use is about `2 * m * slice_size` bytes. With a lower memory limit, the
+//! slices are processed in several passes over byte ranges, as par2cmdline does.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
@@ -41,6 +42,13 @@ use crate::verify::{FileStatus, Outcome, VerifyReport, read_full};
 pub struct RepairOptions {
     /// Threads for the computation. Defaults to one per physical core.
     pub threads: Option<usize>,
+    /// Bytes of memory for the recomputed slices. When they do not fit, they are
+    /// computed in several passes, each for a part of every slice. Defaults to
+    /// [`crate::cpus::default_memory_limit`].
+    pub memory_limit: Option<u64>,
+    /// Replace damaged files without keeping a backup (par2cmdline's `-i`). The
+    /// repaired file is still written to a temporary file first.
+    pub in_place: bool,
 }
 
 /// Why a set could not be repaired. Unless the error is [`RepairError::Commit`],
@@ -177,7 +185,7 @@ pub fn repair_set(
         .as_ref()
         .ok_or(RepairError::InsufficientCriticalData)?;
     let slice_size = main.slice_size;
-    let slice_len = usize::try_from(slice_size).map_err(|_| RepairError::ReportMismatch)?;
+    usize::try_from(slice_size).map_err(|_| RepairError::ReportMismatch)?;
     if slice_size != report.slice_size {
         return Err(RepairError::ReportMismatch);
     }
@@ -288,79 +296,54 @@ pub fn repair_set(
         .threads
         .unwrap_or_else(crate::cpus::default_threads)
         .max(1);
-    let mut reader = SliceReader::default();
-    let mut recovered: HashMap<usize, Vec<u8>> = HashMap::new();
-    let mut used_exponents = Vec::new();
+    let mut solution = None;
     if !missing.is_empty() {
         let logs = input_constant_logs(report.slices.len());
         let missing_logs: Vec<u16> = missing.iter().map(|&g| logs[g]).collect();
-        let solution = solve_fast(&missing_logs, &exponents, threads)
-            .map_or_else(|| solve(&missing_logs, &exponents), Ok)
-            .map_err(|usable| RepairError::Singular {
-                missing: missing.len() as u64,
-                usable: usable as u64,
-            })?;
-        used_exponents = solution.exponents.clone();
-
-        // S_e = R_e + sum over available slices of c_i^e * D_i.
-        let mut encoder = RecoveryEncoder::with_threads(
-            slice_len,
-            report.slices.len(),
-            solution.exponents.clone(),
-            threads,
+        solution = Some(
+            solve_fast(&missing_logs, &exponents, threads)
+                .map_or_else(|| solve(&missing_logs, &exponents), Ok)
+                .map_err(|usable| RepairError::Singular {
+                    missing: missing.len() as u64,
+                    usable: usable as u64,
+                })?,
         );
-        for (g, loc) in report.slices.iter().enumerate() {
-            if let Some(loc) = loc {
-                let path = &report.sources[loc.source];
-                let data = reader.read(path, loc.offset, slice_data_len[g])?;
-                encoder.add_input_slice(g, &data);
-            }
-        }
-        let partial = encoder.finish();
-        let mut combiner = SliceCombiner::new(
-            slice_len,
-            transpose(&solution.inverse, missing.len()),
-            missing.len(),
-            threads,
-        );
-        for (k, (e, mut sum)) in partial.into_iter().enumerate() {
-            let loc = set.recovery_slices[&e];
-            let path = PathBuf::from(loaded.source_name(loc.source));
-            let data = reader.read(&path, loc.slice.data_offset, slice_len)?;
-            if data.len() != slice_len {
-                return Err(RepairError::Io {
-                    path,
-                    error: io::ErrorKind::UnexpectedEof.into(),
-                });
-            }
-            for (s, d) in sum.iter_mut().zip(&data) {
-                *s ^= d;
-            }
-            combiner.add_input_slice(k, &sum);
-        }
-        for (row, data) in combiner.finish().into_iter().enumerate() {
-            recovered.insert(missing[solution.columns[row]], data);
-        }
     }
+    let used_exponents = solution
+        .as_ref()
+        .map(|s| s.exponents.clone())
+        .unwrap_or_default();
 
     // Write every rebuilt file to a temporary file and check it.
-    let mut temps: Vec<PathBuf> = Vec::new();
-    let result = (|| {
-        for &t in &rebuild {
+    let temps: Vec<PathBuf> = rebuild.iter().map(|t| temp_path(&paths[t])).collect();
+    let mut owner: Vec<Option<usize>> = vec![None; report.slices.len()];
+    for (r, &t) in rebuild.iter().enumerate() {
+        let first = first_slice[t].unwrap_or_default();
+        let count = report.files[t].slice_count as usize;
+        for slot in owner.iter_mut().skip(first).take(count) {
+            *slot = Some(r);
+        }
+    }
+    let job = Rebuild {
+        loaded,
+        set,
+        report,
+        slice_size,
+        slice_data_len: &slice_data_len,
+        first_slice: &first_slice,
+        rebuild: &rebuild,
+        temps: &temps,
+        owner: &owner,
+        missing: &missing,
+        threads,
+        memory_limit: options
+            .memory_limit
+            .unwrap_or_else(crate::cpus::default_memory_limit),
+    };
+    let result = job.run(solution.as_ref()).and_then(|()| {
+        for (&t, temp) in rebuild.iter().zip(&temps) {
             let file = &report.files[t];
-            let path = &paths[&t];
-            let temp = temp_path(path);
-            temps.push(temp.clone());
-            let first = first_slice[t].unwrap_or_default();
-            let mut sources = (first..first + file.slice_count as usize).map(|g| {
-                let len = slice_data_len[g];
-                match (&report.slices[g], recovered.get(&g)) {
-                    (Some(loc), _) => reader.read(&report.sources[loc.source], loc.offset, len),
-                    (None, Some(data)) => Ok(data[..len].to_vec()),
-                    (None, None) => Err(RepairError::ReportMismatch),
-                }
-            });
-            let md5 = write_file(&temp, &mut sources)?;
+            let md5 = file_md5(temp)?;
             if Some(md5) != md5_of[t] {
                 return Err(RepairError::Mismatch {
                     name: file.name.clone(),
@@ -368,8 +351,7 @@ pub fn repair_set(
             }
         }
         Ok(())
-    })();
-    drop(reader);
+    });
     if let Err(e) = result {
         for temp in &temps {
             let _ = fs::remove_file(temp);
@@ -399,7 +381,7 @@ pub fn repair_set(
     let mut files = Vec::new();
     for &t in &todo {
         let path = &paths[&t];
-        let backup = if fs::symlink_metadata(path).is_ok() {
+        let backup = if !options.in_place && fs::symlink_metadata(path).is_ok() {
             let backup = backup_path(path);
             fs::rename(path, &backup).map_err(|e| commit(path, e))?;
             Some(backup)
@@ -426,26 +408,190 @@ pub fn repair_set(
     })
 }
 
-/// Reads slices, keeping the files open.
-#[derive(Debug, Default)]
-struct SliceReader {
-    open: HashMap<PathBuf, File>,
+/// Everything needed to write the rebuilt files.
+struct Rebuild<'a> {
+    loaded: &'a LoadResult,
+    set: &'a RecoverySet,
+    report: &'a VerifyReport,
+    slice_size: u64,
+    /// Data bytes of every input slice.
+    slice_data_len: &'a [usize],
+    first_slice: &'a [Option<usize>],
+    /// The files to rebuild (indices into the report), and their temporary files.
+    rebuild: &'a [usize],
+    temps: &'a [PathBuf],
+    /// For every input slice of a file to rebuild, its index in `rebuild`.
+    owner: &'a [Option<usize>],
+    /// The input slices to recompute.
+    missing: &'a [usize],
+    threads: usize,
+    memory_limit: u64,
 }
 
-impl SliceReader {
-    /// Reads `len` bytes at `offset` (fewer at the end of the file).
+impl Rebuild<'_> {
+    /// Writes the temporary files: available slices are copied, missing ones are
+    /// computed. The computation runs over byte ranges of the slices, as many as
+    /// the memory limit requires: range `[a, b)` of every missing slice depends only
+    /// on range `[a, b)` of the available and recovery slices. The first pass also
+    /// copies the available slices.
+    fn run(&self, solution: Option<&Solution>) -> Result<(), RepairError> {
+        let slice_len = self.slice_size as usize;
+        let mut writer = Files::new(true);
+        for (&t, temp) in self.rebuild.iter().zip(self.temps) {
+            let io_error = |error| RepairError::Io {
+                path: temp.clone(),
+                error,
+            };
+            make_parent(temp).map_err(io_error)?;
+            File::create(temp)
+                .and_then(|f| f.set_len(self.report.files[t].length))
+                .map_err(io_error)?;
+        }
+        let mut reader = Files::new(false);
+        let m = self.missing.len();
+        // S and the rebuilt slices are in memory at the same time.
+        let range = crate::encoder::pass_len(slice_len, 2 * m, self.memory_limit);
+        let mut start = 0;
+        loop {
+            let end = (start + range).min(slice_len);
+            let mut encoder = solution.map(|s| {
+                RecoveryEncoder::with_threads(
+                    end - start,
+                    self.report.slices.len(),
+                    s.exponents.clone(),
+                    self.threads,
+                )
+            });
+            for (g, loc) in self.report.slices.iter().enumerate() {
+                let Some(loc) = loc else { continue };
+                let len = self.slice_data_len[g];
+                let source = &self.report.sources[loc.source];
+                let copy = start == 0 && self.owner[g].is_some();
+                // The whole slice when it is copied, else the range of this pass.
+                let (from, to) = if copy {
+                    (0, len)
+                } else {
+                    (start.min(len), end.min(len))
+                };
+                if from == to || (!copy && encoder.is_none()) {
+                    continue;
+                }
+                let data = reader.read(source, loc.offset + from as u64, to - from)?;
+                if let Some(r) = self.owner[g].filter(|_| copy) {
+                    let offset = self.slice_offset(g, r);
+                    writer.write(&self.temps[r], offset, &data)?;
+                }
+                if let Some(enc) = encoder.as_mut() {
+                    let lo = start - from;
+                    let hi = (end.min(len)).saturating_sub(from).max(lo);
+                    if lo < data.len() {
+                        enc.add_input_slice(g, &data[lo..hi.min(data.len())]);
+                    }
+                }
+            }
+            if let (Some(encoder), Some(solution)) = (encoder, solution) {
+                self.solve_range(encoder, solution, start, end, &mut reader, &mut writer)?;
+            }
+            start = end;
+            if start >= slice_len || solution.is_none() {
+                break;
+            }
+        }
+        writer.sync()
+    }
+
+    /// Offset of input slice `g` in the file `rebuild[r]`.
+    fn slice_offset(&self, g: usize, r: usize) -> u64 {
+        let first = self.first_slice[self.rebuild[r]].unwrap_or_default();
+        (g - first) as u64 * self.slice_size
+    }
+
+    /// Finishes `S` for bytes `start..end`, applies the inverse matrix and writes
+    /// those bytes of every missing slice.
+    fn solve_range(
+        &self,
+        encoder: RecoveryEncoder,
+        solution: &Solution,
+        start: usize,
+        end: usize,
+        reader: &mut Files,
+        writer: &mut Files,
+    ) -> Result<(), RepairError> {
+        let m = self.missing.len();
+        let len = end - start;
+        let mut combiner =
+            SliceCombiner::new(len, transpose(&solution.inverse, m), m, self.threads);
+        for (k, (e, mut sum)) in encoder.finish().into_iter().enumerate() {
+            let loc = self.set.recovery_slices[&e];
+            let path = PathBuf::from(self.loaded.source_name(loc.source));
+            let data = reader.read(&path, loc.slice.data_offset + start as u64, len)?;
+            for (s, d) in sum.iter_mut().zip(&data) {
+                *s ^= d;
+            }
+            combiner.add_input_slice(k, &sum);
+        }
+        for (row, data) in combiner.finish().into_iter().enumerate() {
+            let g = self.missing[solution.columns[row]];
+            let Some(r) = self.owner[g] else {
+                return Err(RepairError::ReportMismatch);
+            };
+            let n = self.slice_data_len[g].min(end).saturating_sub(start);
+            if n > 0 {
+                let offset = self.slice_offset(g, r) + start as u64;
+                writer.write(&self.temps[r], offset, &data[..n])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A few open files, for reading or writing at given offsets. Files are reopened
+/// as needed, so sets with thousands of files stay under the open-file limit.
+#[derive(Debug)]
+struct Files {
+    write: bool,
+    open: Vec<(PathBuf, File)>,
+}
+
+impl Files {
+    const KEEP: usize = 16;
+
+    fn new(write: bool) -> Self {
+        Self {
+            write,
+            open: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, path: &Path) -> io::Result<&mut File> {
+        let i = match self.open.iter().position(|(p, _)| p == path) {
+            Some(i) => i,
+            None => {
+                let file = if self.write {
+                    OpenOptions::new().write(true).open(path)?
+                } else {
+                    File::open(path)?
+                };
+                if self.open.len() >= Self::KEEP {
+                    let (_, old) = self.open.remove(0);
+                    if self.write {
+                        old.sync_all()?;
+                    }
+                }
+                self.open.push((path.to_path_buf(), file));
+                self.open.len() - 1
+            }
+        };
+        Ok(&mut self.open[i].1)
+    }
+
+    /// Reads exactly `len` bytes at `offset`.
     fn read(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, RepairError> {
         let io_error = |error| RepairError::Io {
             path: path.to_path_buf(),
             error,
         };
-        if !self.open.contains_key(path) {
-            let file = File::open(path).map_err(io_error)?;
-            self.open.insert(path.to_path_buf(), file);
-        }
-        let Some(file) = self.open.get_mut(path) else {
-            return Err(RepairError::ReportMismatch);
-        };
+        let file = self.get(path).map_err(io_error)?;
         file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
         let mut buf = vec![0u8; len];
         let n = read_full(file, &mut buf).map_err(io_error)?;
@@ -454,29 +600,47 @@ impl SliceReader {
         }
         Ok(buf)
     }
+
+    /// Writes `data` at `offset`.
+    fn write(&mut self, path: &Path, offset: u64, data: &[u8]) -> Result<(), RepairError> {
+        let io_error = |error| RepairError::Io {
+            path: path.to_path_buf(),
+            error,
+        };
+        let file = self.get(path).map_err(io_error)?;
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.write_all(data))
+            .map_err(io_error)
+    }
+
+    /// Flushes the files still open to disk (the others were closed after writing).
+    fn sync(&mut self) -> Result<(), RepairError> {
+        for (path, file) in &self.open {
+            file.sync_all().map_err(|error| RepairError::Io {
+                path: path.clone(),
+                error,
+            })?;
+        }
+        Ok(())
+    }
 }
 
-/// Writes the pieces to `path` (creating its directory) and returns their MD5.
-fn write_file(
-    path: &Path,
-    pieces: &mut dyn Iterator<Item = Result<Vec<u8>, RepairError>>,
-) -> Result<Md5Hash, RepairError> {
+/// MD5 of a whole file.
+fn file_md5(path: &Path) -> Result<Md5Hash, RepairError> {
     let io_error = |error| RepairError::Io {
         path: path.to_path_buf(),
         error,
     };
-    make_parent(path).map_err(io_error)?;
-    let mut out = BufWriter::with_capacity(1 << 20, File::create(path).map_err(io_error)?);
+    let mut file = File::open(path).map_err(io_error)?;
     let mut hasher = Md5::new();
-    for piece in pieces {
-        let piece = piece?;
-        hasher.update(&piece);
-        out.write_all(&piece).map_err(io_error)?;
+    let mut buf = vec![0u8; 4 << 20];
+    loop {
+        let n = read_full(&mut file, &mut buf).map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
     }
-    out.into_inner()
-        .map_err(|e| io_error(e.into_error()))?
-        .sync_all()
-        .map_err(io_error)?;
     Ok(Md5Hash(hasher.finalize().into()))
 }
 

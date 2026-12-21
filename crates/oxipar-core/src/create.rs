@@ -5,19 +5,21 @@
 //! size, the Main, File Description and IFSC packets are byte-identical to the ones
 //! par2cmdline writes.
 
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::body::SliceChecksum;
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
-use crate::encoder::RecoveryEncoder;
+use md5::{Digest, Md5};
+
+use crate::encoder::{RecoveryEncoder, pass_len};
 use crate::hash::{FileId, Md5Hash, RecoverySetId, md5};
-use crate::hashing::{FileHashes, MD5_16K_LEN, SliceHasherPool, WholeFileHasher};
-use crate::packet::{PacketType, encode_packet};
+use crate::hashing::{FileHashes, MD5_16K_LEN, SliceHasherPool, WholeFilePool};
+use crate::packet::{HEADER_LEN, PacketType, encode_packet};
 use crate::recovery::{
-    PlanError, VolumePlan, VolumeScheme, plan_volumes, slices_for_percent, volume_file_names,
-    write_volume,
+    PlanError, VolumePlan, VolumeScheme, plan_volumes, shift_plans, slices_for_percent,
+    volume_file_names, write_volume, write_volume_with,
 };
 use crate::volume::split_par2_name;
 
@@ -164,6 +166,81 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The files to protect, found from the paths given on the command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputFiles {
+    /// The files, in the order given; the contents of a directory sorted by name.
+    pub files: Vec<PathBuf>,
+    /// Paths left out, and why.
+    pub skipped: Vec<(PathBuf, &'static str)>,
+}
+
+/// Expands the paths given for creation, as par2cmdline does: with `recurse`,
+/// directories are searched recursively (`-R`); without it, they are skipped.
+/// Symbolic links to files are used only with `follow_symlinks` (`-L`), and links
+/// to directories are never followed. Paths that do not exist are kept, so that
+/// creation reports them.
+pub fn collect_inputs(
+    paths: &[PathBuf],
+    recurse: bool,
+    follow_symlinks: bool,
+) -> Result<InputFiles, CreateError> {
+    let mut out = InputFiles::default();
+    for path in paths {
+        add_input(path, recurse, follow_symlinks, true, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn add_input(
+    path: &Path,
+    recurse: bool,
+    follow_symlinks: bool,
+    given: bool,
+    out: &mut InputFiles,
+) -> Result<(), CreateError> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        out.files.push(path.to_path_buf());
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        if !follow_symlinks {
+            out.skipped
+                .push((path.to_path_buf(), "symbolic link (use -L to follow it)"));
+        } else if fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            out.files.push(path.to_path_buf());
+        } else {
+            out.skipped.push((
+                path.to_path_buf(),
+                "symbolic link to a directory or nothing",
+            ));
+        }
+    } else if meta.is_dir() {
+        if !recurse {
+            if given {
+                out.skipped
+                    .push((path.to_path_buf(), "directory (use -R to include it)"));
+            }
+            return Ok(());
+        }
+        let io_err = |e| crate::Error::io(&path.display().to_string(), e);
+        let mut entries: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(io_err)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<_, _>>()
+            .map_err(io_err)?;
+        entries.sort();
+        for entry in entries {
+            add_input(&entry, recurse, follow_symlinks, false, out)?;
+        }
+    } else if meta.is_file() {
+        out.files.push(path.to_path_buf());
+    } else {
+        out.skipped.push((path.to_path_buf(), "not a regular file"));
+    }
+    Ok(())
 }
 
 /// Number of slices a file of `length` bytes occupies.
@@ -369,6 +446,13 @@ pub struct CreateOptions {
     pub creator: Option<String>,
     /// Threads for the recovery computation. Defaults to one per physical core.
     pub threads: Option<usize>,
+    /// Exponent of the first recovery slice (par2cmdline's `-f`). Lets a later set
+    /// of volumes add new recovery slices to an existing set.
+    pub first_exponent: u32,
+    /// Bytes of memory for the recovery data. When all of it does not fit, it is
+    /// computed in several passes over the input files, each for a part of every
+    /// slice. Defaults to [`crate::cpus::default_memory_limit`].
+    pub memory_limit: Option<u64>,
 }
 
 /// How the slice size is chosen.
@@ -400,6 +484,8 @@ impl Default for CreateOptions {
             base_path: None,
             creator: None,
             threads: None,
+            first_exponent: 0,
+            memory_limit: None,
         }
     }
 }
@@ -452,7 +538,8 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 /// (`base.volXX+YY.par2`, next to `output`).
 ///
 /// Each input file is read once in full (plus its first 16 KiB beforehand, to
-/// order the files). Empty files are left out and listed in the report, as
+/// order the files). When the recovery data does not fit in the memory limit, the
+/// files are read again in parts, once per extra pass. Empty files are left out and listed in the report, as
 /// par2cmdline does. No output file may exist yet; if anything fails, the files
 /// written so far are removed.
 pub fn create_set(
@@ -527,7 +614,18 @@ pub fn create_set(
     };
     let recovery_count =
         u32::try_from(recovery_count).map_err(|_| PlanError::TooManySlices(u32::MAX))?;
-    let plans = plan_volumes(recovery_count, options.scheme)?;
+    let largest_file_slices = lengths
+        .iter()
+        .map(|&l| slices_for(l, slice_size))
+        .max()
+        .unwrap_or(0);
+    let mut plans = plan_volumes(
+        recovery_count,
+        options.scheme,
+        u32::try_from(largest_file_slices).unwrap_or(u32::MAX),
+    )?;
+    shift_plans(&mut plans, options.first_exponent)?;
+    let first_exponent = options.first_exponent;
     let stem = output
         .file_name()
         .and_then(|n| n.to_str())
@@ -537,7 +635,7 @@ pub fn create_set(
             reason: "output name must end in .par2",
         })?;
     let dir = output.parent().unwrap_or(Path::new(""));
-    let volume_paths: Vec<PathBuf> = volume_file_names(&stem, &plans)
+    let volume_paths: Vec<PathBuf> = volume_file_names(&stem, &plans, options.scheme)
         .into_iter()
         .map(|n| dir.join(n))
         .collect();
@@ -554,46 +652,61 @@ pub fn create_set(
         .threads
         .unwrap_or_else(crate::cpus::default_threads)
         .max(1);
+    let budget = options
+        .memory_limit
+        .unwrap_or_else(crate::cpus::default_memory_limit);
+    // The first `range` bytes of every recovery slice are computed during this pass.
+    let range = pass_len(slice_len, recovery_count as usize, budget);
     let mut encoder = (recovery_count > 0).then(|| {
         RecoveryEncoder::with_threads(
-            slice_len,
+            range,
             input_slices as usize,
-            (0..recovery_count).collect(),
+            (first_exponent..first_exponent + recovery_count).collect(),
             threads,
         )
     });
-    // Slice checksums are computed on helper threads; the whole-file MD5, which is
-    // sequential, stays on this thread.
+    // Slice checksums and whole-file MD5s are computed on helper threads, while
+    // this thread reads and feeds the encoder. The whole-file MD5 of one file is
+    // sequential, but files are spread over several workers.
     let hash_threads = threads.clamp(1, 4);
     let mut slice_hasher = SliceHasherPool::new(slice_size, hash_threads);
-    let mut whole_files = Vec::with_capacity(planned.len());
+    let whole_pool = WholeFilePool::new(hash_threads, (64 << 20) / slice_len.max(1));
+    let mut slice_ranges = Vec::with_capacity(planned.len());
     let mut next_slice = 0usize;
     let mut buf = vec![0u8; slice_len];
-    for p in &planned {
+    for (f, p) in planned.iter().enumerate() {
         let file = File::open(p.path).map_err(|e| io_err(p.path, e))?;
         let mut reader = BufReader::with_capacity(slice_len.clamp(64 * 1024, 4 << 20), file);
-        let mut whole = WholeFileHasher::new();
         let first_slice = next_slice;
         loop {
             let n = read_full(&mut reader, &mut buf).map_err(|e| io_err(p.path, e))?;
             if n == 0 {
                 break;
             }
-            whole.update(&buf[..n]);
-            slice_hasher.submit(next_slice, buf[..n].to_vec());
+            let chunk: std::sync::Arc<[u8]> = buf[..n].into();
+            whole_pool.update(f, chunk.clone());
+            slice_hasher.submit_shared(next_slice, chunk);
             if let Some(enc) = encoder.as_mut() {
-                enc.add_input_slice(next_slice, &buf[..n]);
+                enc.add_input_slice(next_slice, &buf[..n.min(range)]);
             }
             next_slice += 1;
             if n < slice_len {
                 break;
             }
         }
-        let (length, md5, md5_16k) = whole.finish();
+        whole_pool.end(f);
+        slice_ranges.push(first_slice..next_slice);
+    }
+    let mut whole = whole_pool.finish();
+    let mut whole_files = Vec::with_capacity(planned.len());
+    for (f, (p, range)) in planned.iter().zip(slice_ranges).enumerate() {
+        let Some((length, md5, md5_16k)) = whole.get_mut(f).and_then(Option::take) else {
+            return Err(CreateError::InputChanged(p.path.to_path_buf()));
+        };
         if length != p.length {
             return Err(CreateError::InputChanged(p.path.to_path_buf()));
         }
-        whole_files.push((p, length, md5, md5_16k, first_slice..next_slice));
+        whole_files.push((p, length, md5, md5_16k, range));
     }
     let mut checksums = slice_hasher.finish();
     let mut files = Vec::with_capacity(planned.len());
@@ -640,7 +753,19 @@ pub fn create_set(
 
     // 4. Write everything, removing partial output on failure.
     let mut written: Vec<PathBuf> = Vec::new();
-    let result = write_outputs(&set, output, &volume_paths, &plans, &recovery, &mut written);
+    let result = if range == slice_len {
+        write_outputs(&set, output, &volume_paths, &plans, &recovery, &mut written)
+    } else {
+        let layout = Layout {
+            set: &set,
+            volume_paths: &volume_paths,
+            plans: &plans,
+            planned: &planned,
+            slice_len,
+            input_slices: input_slices as usize,
+        };
+        write_in_passes(&layout, output, recovery, range, threads, &mut written)
+    };
     if let Err(e) = result {
         for path in &written {
             let _ = fs::remove_file(path);
@@ -665,8 +790,10 @@ fn write_outputs(
     written: &mut Vec<PathBuf>,
 ) -> Result<(), CreateError> {
     write_new_file(output, written, |w| set.write_index(w))?;
+    let base = plans.first().map_or(0, |p| p.first) as usize;
     for (path, plan) in volume_paths.iter().zip(plans) {
-        let range = plan.first as usize..(plan.first + plan.count) as usize;
+        let start = plan.first as usize - base;
+        let range = start..start + plan.count as usize;
         let slices: Vec<(u32, &[u8])> = recovery
             .get(range)
             .unwrap_or_default()
@@ -674,6 +801,136 @@ fn write_outputs(
             .map(|(e, data)| (*e, data.as_slice()))
             .collect();
         write_new_file(path, written, |w| write_volume(w, set, &slices))?;
+    }
+    Ok(())
+}
+
+/// What the passes after the first one need to know.
+struct Layout<'a> {
+    set: &'a IndexSet,
+    volume_paths: &'a [PathBuf],
+    plans: &'a [VolumePlan],
+    /// The input files, in Main order.
+    planned: &'a [Planned<'a>],
+    slice_len: usize,
+    input_slices: usize,
+}
+
+/// Writes the index and the volumes when the recovery data is computed in passes.
+///
+/// `first` holds the first `range` bytes of every recovery slice. The volumes are
+/// written with that data and zeros after it, then each further pass reads the next
+/// `range` bytes of every input slice, computes the same bytes of every recovery
+/// slice and writes them in place. Each packet's MD5 is accumulated along the way
+/// (the ranges come in order) and written last.
+fn write_in_passes(
+    layout: &Layout<'_>,
+    output: &Path,
+    first: Vec<(u32, Vec<u8>)>,
+    range: usize,
+    threads: usize,
+    written: &mut Vec<PathBuf>,
+) -> Result<(), CreateError> {
+    let set = layout.set;
+    let slice_len = layout.slice_len;
+    write_new_file(output, written, |w| set.write_index(w))?;
+    // Where each recovery packet is: volume index and offset.
+    let mut places: Vec<(usize, u64)> = vec![(0, 0); first.len()];
+    let base = layout.plans.first().map_or(0, |p| p.first);
+    for (v, (path, plan)) in layout.volume_paths.iter().zip(layout.plans).enumerate() {
+        let start = (plan.first - base) as usize;
+        let exponents: Vec<u32> = (plan.first..plan.first + plan.count).collect();
+        let mut offsets = Vec::new();
+        write_new_file(path, written, |w| {
+            offsets = write_volume_with(w, set, &exponents, |j, buf| {
+                buf.clear();
+                if let Some((_, data)) = first.get(start + j) {
+                    buf.extend_from_slice(data);
+                }
+                buf.resize(slice_len, 0);
+            })?;
+            Ok(())
+        })?;
+        for (j, offset) in offsets.into_iter().enumerate() {
+            places[start + j] = (v, offset);
+        }
+    }
+    let mut hashers: Vec<Md5> = first
+        .iter()
+        .map(|(e, data)| {
+            let mut h = Md5::new();
+            h.update(set.set_id.as_bytes());
+            h.update(PacketType::RecvSlic.to_bytes());
+            h.update(e.to_le_bytes());
+            h.update(data);
+            h
+        })
+        .collect();
+    let exponents: Vec<u32> = first.iter().map(|(e, _)| *e).collect();
+    drop(first);
+
+    let io_err = |p: &Path, e| CreateError::Io(crate::Error::io(&p.display().to_string(), e));
+    let mut volumes = Vec::with_capacity(layout.volume_paths.len());
+    for path in layout.volume_paths {
+        volumes.push(
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|e| io_err(path, e))?,
+        );
+    }
+    // Recovery data starts after the packet header and the 4-byte exponent.
+    let data_at = (HEADER_LEN + 4) as u64;
+    let slice = slice_len as u64;
+    let mut buf = vec![0u8; range];
+    let mut start = range;
+    while start < slice_len {
+        let end = (start + range).min(slice_len);
+        let mut encoder = RecoveryEncoder::with_threads(
+            end - start,
+            layout.input_slices,
+            exponents.clone(),
+            threads,
+        );
+        let mut index = 0usize;
+        for p in layout.planned {
+            let mut file = File::open(p.path).map_err(|e| io_err(p.path, e))?;
+            for k in 0..slices_for(p.length, slice) {
+                let data_len = (p.length - k * slice).min(slice) as usize;
+                if data_len > start {
+                    let n = data_len.min(end) - start;
+                    file.seek(SeekFrom::Start(k * slice + start as u64))
+                        .and_then(|_| file.read_exact(&mut buf[..n]))
+                        .map_err(|e| io_err(p.path, e))?;
+                    encoder.add_input_slice(index, &buf[..n]);
+                }
+                index += 1;
+            }
+        }
+        for (j, (_, data)) in encoder.finish().into_iter().enumerate() {
+            let (v, offset) = places[j];
+            let path = &layout.volume_paths[v];
+            volumes[v]
+                .seek(SeekFrom::Start(offset + data_at + start as u64))
+                .and_then(|_| volumes[v].write_all(&data))
+                .map_err(|err| io_err(path, err))?;
+            hashers[j].update(&data);
+        }
+        start = end;
+    }
+    for ((hasher, &(v, offset)), path) in hashers
+        .into_iter()
+        .zip(&places)
+        .zip(places.iter().map(|&(v, _)| &layout.volume_paths[v]))
+    {
+        let digest: [u8; 16] = hasher.finalize().into();
+        volumes[v]
+            .seek(SeekFrom::Start(offset + 16))
+            .and_then(|_| volumes[v].write_all(&digest))
+            .map_err(|e| io_err(path, e))?;
+    }
+    for (file, path) in volumes.iter().zip(layout.volume_paths) {
+        file.sync_all().map_err(|e| io_err(path, e))?;
     }
     Ok(())
 }
@@ -736,6 +993,37 @@ mod tests {
         );
         assert!(name_relative_to(base, Path::new("/data/other.txt")).is_err());
         assert!(name_relative_to(base, Path::new("/data/set")).is_err());
+    }
+
+    #[test]
+    fn inputs_are_collected_like_par2cmdline() {
+        let dir = std::env::temp_dir().join(format!("oxipar-collect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("d/sub")).unwrap();
+        for name in ["d/b.bin", "d/a.bin", "d/sub/c.bin", "top.bin"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let p = |n: &str| dir.join(n);
+        let plain = collect_inputs(&[p("top.bin"), p("d")], false, false).unwrap();
+        assert_eq!(plain.files, [p("top.bin")]);
+        assert_eq!(plain.skipped.len(), 1);
+        let deep = collect_inputs(&[p("d"), p("missing")], true, false).unwrap();
+        assert_eq!(
+            deep.files,
+            [p("d/a.bin"), p("d/b.bin"), p("d/sub/c.bin"), p("missing")]
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(p("top.bin"), p("d/link.bin")).unwrap();
+            std::os::unix::fs::symlink(p("d/sub"), p("d/linkdir")).unwrap();
+            let no = collect_inputs(&[p("d")], true, false).unwrap();
+            assert!(!no.files.contains(&p("d/link.bin")));
+            assert_eq!(no.skipped.len(), 2);
+            let yes = collect_inputs(&[p("d")], true, true).unwrap();
+            assert!(yes.files.contains(&p("d/link.bin")));
+            assert!(!yes.files.iter().any(|f| f.starts_with(p("d/linkdir"))));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

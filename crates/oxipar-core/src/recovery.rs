@@ -71,6 +71,9 @@ pub enum VolumeScheme {
     /// take one extra slice when the division is not exact. `None` uses as many files
     /// as the variable scheme would.
     Uniform(Option<u32>),
+    /// par2cmdline's `-l`: files grow as in [`VolumeScheme::Variable`], but none
+    /// holds more slices than the largest input file has.
+    Limited,
 }
 
 /// One recovery volume file: a run of consecutive exponents.
@@ -88,6 +91,14 @@ pub enum PlanError {
     /// More recovery slices than PAR2 can address.
     #[error("{0} recovery slices exceed the limit of {MAX_RECOVERY_SLICES}")]
     TooManySlices(u32),
+    /// The exponents would pass the highest one PAR2 allows.
+    #[error("recovery exponents {first} to {last} exceed the limit of {MAX_RECOVERY_SLICES}")]
+    ExponentsOutOfRange {
+        /// First exponent.
+        first: u32,
+        /// Last exponent.
+        last: u64,
+    },
     /// More files than recovery slices, or zero files.
     #[error("cannot spread {slices} recovery slices over {files} files")]
     BadFileCount {
@@ -99,11 +110,18 @@ pub enum PlanError {
 }
 
 /// Splits `total` recovery slices (exponents `0..total`) into volume files.
-pub fn plan_volumes(total: u32, scheme: VolumeScheme) -> Result<Vec<VolumePlan>, PlanError> {
+///
+/// `largest_file_slices` is the number of slices of the largest input file. Only
+/// [`VolumeScheme::Limited`] uses it.
+pub fn plan_volumes(
+    total: u32,
+    scheme: VolumeScheme,
+    largest_file_slices: u32,
+) -> Result<Vec<VolumePlan>, PlanError> {
     if total > MAX_RECOVERY_SLICES {
         return Err(PlanError::TooManySlices(total));
     }
-    let variable_sizes = || {
+    let variable_sizes = |total: u32| {
         let mut sizes = Vec::new();
         let (mut left, mut next) = (total, 1u32);
         while left > 0 {
@@ -115,12 +133,12 @@ pub fn plan_volumes(total: u32, scheme: VolumeScheme) -> Result<Vec<VolumePlan>,
         sizes
     };
     let sizes = match scheme {
-        VolumeScheme::Variable => variable_sizes(),
+        VolumeScheme::Variable => variable_sizes(total),
         VolumeScheme::Uniform(files) => {
             // An explicit file count needs at least that many slices (par2cmdline
             // rejects `-c 0 -n 1` too), while `-u` alone with no slices is fine.
             let explicit = files.is_some();
-            let files = files.unwrap_or(variable_sizes().len() as u32);
+            let files = files.unwrap_or(variable_sizes(total).len() as u32);
             if total == 0 && !explicit {
                 Vec::new()
             } else if files == 0 || files > total {
@@ -132,6 +150,16 @@ pub fn plan_volumes(total: u32, scheme: VolumeScheme) -> Result<Vec<VolumePlan>,
                 let (base, extra) = (total / files, total % files);
                 (0..files).map(|i| base + u32::from(i < extra)).collect()
             }
+        }
+        VolumeScheme::Limited => {
+            // Observed in par2cmdline 2.0.0: the last `full` files hold exactly
+            // `limit` slices each, as many as leave at least `limit` slices for the
+            // first files, which grow 1, 2, 4, ... as in the variable scheme.
+            let limit = largest_file_slices.max(1);
+            let full = (total / limit).saturating_sub(1);
+            let mut sizes = variable_sizes(total - full * limit);
+            sizes.extend(std::iter::repeat_n(limit, full as usize));
+            sizes
         }
     };
     let mut first = 0;
@@ -145,17 +173,47 @@ pub fn plan_volumes(total: u32, scheme: VolumeScheme) -> Result<Vec<VolumePlan>,
         .collect())
 }
 
+/// Moves every plan up by `first_exponent` (par2cmdline's `-f`).
+pub fn shift_plans(plans: &mut [VolumePlan], first_exponent: u32) -> Result<(), PlanError> {
+    let total: u64 = plans.iter().map(|p| u64::from(p.count)).sum();
+    let last = u64::from(first_exponent) + total;
+    if last > u64::from(MAX_RECOVERY_SLICES) {
+        return Err(PlanError::ExponentsOutOfRange {
+            first: first_exponent,
+            last,
+        });
+    }
+    for plan in plans {
+        plan.first += first_exponent;
+    }
+    Ok(())
+}
+
 fn digits(n: u32) -> usize {
     n.max(1).ilog10() as usize + 1
 }
 
 /// File names of the volumes, as par2cmdline forms them: `base.volFIRST+COUNT.par2`,
-/// with FIRST zero-padded to the width of the total slice count and COUNT to the
-/// width of the largest count.
-pub fn volume_file_names(base: &str, plans: &[VolumePlan]) -> Vec<String> {
-    let total = plans.iter().map(|p| p.first + p.count).max().unwrap_or(0);
+/// with FIRST zero-padded to the width of the end of the last exponent range and
+/// COUNT to the width of the largest count.
+///
+/// One exception, observed in par2cmdline 2.0.0: with [`VolumeScheme::Limited`],
+/// when the limit changes the layout, FIRST is padded to the width of the last
+/// file's first exponent instead.
+pub fn volume_file_names(base: &str, plans: &[VolumePlan], scheme: VolumeScheme) -> Vec<String> {
+    let end = plans.iter().map(|p| p.first + p.count).max().unwrap_or(0);
     let largest = plans.iter().map(|p| p.count).max().unwrap_or(0);
-    let (wf, wc) = (digits(total), digits(largest));
+    let limited_layout = scheme == VolumeScheme::Limited && {
+        let total = plans.iter().map(|p| p.count).sum();
+        let counts = |ps: &[VolumePlan]| ps.iter().map(|p| p.count).collect::<Vec<_>>();
+        plan_volumes(total, VolumeScheme::Variable, 0).map(|v| counts(&v)) != Ok(counts(plans))
+    };
+    let width_end = if limited_layout {
+        plans.iter().map(|p| p.first).max().unwrap_or(0)
+    } else {
+        end
+    };
+    let (wf, wc) = (digits(width_end), digits(largest));
     plans
         .iter()
         .map(|p| format!("{base}.vol{:0wf$}+{:0wc$}.par2", p.first, p.count))
@@ -170,27 +228,51 @@ pub fn volume_file_names(base: &str, plans: &[VolumePlan]) -> Vec<String> {
 /// IFSCs, cycled in that order), spread evenly: after recovery packet `j` come the
 /// critical packets `floor(j*T/k)..floor((j+1)*T/k)`, where `T` is the total number
 /// of critical packets in the file.
-pub fn write_volume<W: Write>(
+pub fn write_volume<W: Write>(out: W, set: &IndexSet, slices: &[(u32, &[u8])]) -> io::Result<()> {
+    let exponents: Vec<u32> = slices.iter().map(|&(e, _)| e).collect();
+    write_volume_with(out, set, &exponents, |j, buf| {
+        buf.clear();
+        buf.extend_from_slice(slices[j].1);
+    })
+    .map(|_| ())
+}
+
+/// Like [`write_volume`], with the data of the `j`-th recovery slice written into the
+/// buffer by `data(j, buffer)`, one slice at a time. Returns the offset of every
+/// recovery slice packet in the file.
+pub(crate) fn write_volume_with<W: Write>(
     mut out: W,
     set: &IndexSet,
-    slices: &[(u32, &[u8])],
-) -> io::Result<()> {
+    exponents: &[u32],
+    mut data: impl FnMut(usize, &mut Vec<u8>),
+) -> io::Result<Vec<u64>> {
     let mut packets = set.packets();
     let creator = packets.pop().unwrap_or_default();
     let critical = packets;
-    let k = slices.len();
+    let k = exponents.len();
+    let mut offsets = Vec::with_capacity(k);
+    let mut position = 0u64;
+    let emit = |out: &mut W, position: &mut u64, bytes: &[u8]| -> io::Result<()> {
+        *position += bytes.len() as u64;
+        out.write_all(bytes)
+    };
     if k > 0 && !critical.is_empty() {
         let copies = k.ilog2() as usize + 1;
         let total = copies * critical.len();
-        for (j, (exponent, data)) in slices.iter().enumerate() {
-            out.write_all(&recovery_packet(set.set_id, *exponent, data))?;
+        let mut buf = Vec::new();
+        for (j, &exponent) in exponents.iter().enumerate() {
+            data(j, &mut buf);
+            offsets.push(position);
+            let packet = recovery_packet(set.set_id, exponent, &buf);
+            emit(&mut out, &mut position, &packet)?;
             for c in (j * total / k)..((j + 1) * total / k) {
-                out.write_all(&critical[c % critical.len()])?;
+                emit(&mut out, &mut position, &critical[c % critical.len()])?;
             }
         }
     }
-    out.write_all(&creator)?;
-    out.flush()
+    emit(&mut out, &mut position, &creator)?;
+    out.flush()?;
+    Ok(offsets)
 }
 
 /// Encodes one Recovery Slice packet.
@@ -216,7 +298,7 @@ mod tests {
     use crate::gf16::{exp2, mul};
 
     fn sizes(total: u32, scheme: VolumeScheme) -> Vec<u32> {
-        plan_volumes(total, scheme)
+        plan_volumes(total, scheme, 0)
             .unwrap()
             .iter()
             .map(|p| p.count)
@@ -244,20 +326,95 @@ mod tests {
         assert_eq!(sizes(7, VolumeScheme::Uniform(Some(3))), [3, 2, 2]);
         assert_eq!(sizes(12, VolumeScheme::Uniform(None)), [3, 3, 3, 3]);
         assert_eq!(sizes(5, VolumeScheme::Uniform(None)), [2, 2, 1]);
-        assert!(plan_volumes(3, VolumeScheme::Uniform(Some(4))).is_err());
-        assert!(plan_volumes(3, VolumeScheme::Uniform(Some(0))).is_err());
-        assert!(plan_volumes(0, VolumeScheme::Uniform(Some(1))).is_err());
+        assert!(plan_volumes(3, VolumeScheme::Uniform(Some(4)), 0).is_err());
+        assert!(plan_volumes(3, VolumeScheme::Uniform(Some(0)), 0).is_err());
+        assert!(plan_volumes(0, VolumeScheme::Uniform(Some(1)), 0).is_err());
         assert!(
-            plan_volumes(0, VolumeScheme::Uniform(None))
+            plan_volumes(0, VolumeScheme::Uniform(None), 0)
                 .unwrap()
                 .is_empty()
         );
-        assert!(plan_volumes(70_000, VolumeScheme::Variable).is_err());
+        assert!(plan_volumes(70_000, VolumeScheme::Variable, 0).is_err());
+    }
+
+    #[test]
+    fn limited_scheme_matches_par2cmdline() {
+        let sizes = |total, largest| -> Vec<u32> {
+            plan_volumes(total, VolumeScheme::Limited, largest)
+                .unwrap()
+                .iter()
+                .map(|p| p.count)
+                .collect()
+        };
+        // Observed with par2cmdline 2.0.0 (-l), for the largest file's slice count.
+        assert_eq!(sizes(7, 7), [1, 2, 4]);
+        assert_eq!(sizes(14, 7), [1, 2, 4, 7]);
+        assert_eq!(sizes(15, 7), [1, 2, 4, 1, 7]);
+        assert_eq!(sizes(25, 7), [1, 2, 4, 4, 7, 7]);
+        assert_eq!(sizes(30, 7), [1, 2, 4, 2, 7, 7, 7]);
+        assert_eq!(sizes(10, 5), [1, 2, 2, 5]);
+        assert_eq!(sizes(13, 5), [1, 2, 4, 1, 5]);
+        assert_eq!(sizes(17, 9), [1, 2, 4, 8, 2]);
+        assert_eq!(sizes(18, 9), [1, 2, 4, 2, 9]);
+        assert_eq!(sizes(60, 16), [1, 2, 4, 8, 13, 16, 16]);
+        assert_eq!(sizes(60, 32), [1, 2, 4, 8, 16, 29]);
+        assert_eq!(sizes(100, 30), [1, 2, 4, 8, 16, 9, 30, 30]);
+        assert_eq!(sizes(200, 69), [1, 2, 4, 8, 16, 32, 64, 4, 69]);
+        assert_eq!(sizes(4, 1), [1, 1, 1, 1]);
+        assert_eq!(sizes(5, 2), [1, 2, 2]);
+        assert!(sizes(0, 3).is_empty());
+    }
+
+    #[test]
+    fn limited_names_match_par2cmdline() {
+        let names = |total, largest| {
+            let plans = plan_volumes(total, VolumeScheme::Limited, largest).unwrap();
+            let names = volume_file_names("x", &plans, VolumeScheme::Limited);
+            (names[0].clone(), names[names.len() - 1].clone())
+        };
+        // Observed with par2cmdline 2.0.0.
+        assert_eq!(
+            names(100, 25),
+            ("x.vol00+01.par2".into(), "x.vol75+25.par2".into())
+        );
+        assert_eq!(
+            names(100, 50),
+            ("x.vol00+01.par2".into(), "x.vol50+50.par2".into())
+        );
+        assert_eq!(
+            names(101, 1),
+            ("x.vol000+1.par2".into(), "x.vol100+1.par2".into())
+        );
+        assert_eq!(
+            names(101, 5),
+            ("x.vol00+1.par2".into(), "x.vol96+5.par2".into())
+        );
+        assert_eq!(
+            names(110, 5),
+            ("x.vol000+1.par2".into(), "x.vol105+5.par2".into())
+        );
+        // The limit does not change the layout: named as the variable scheme.
+        assert_eq!(
+            names(100, 2250),
+            ("x.vol000+01.par2".into(), "x.vol063+37.par2".into())
+        );
+    }
+
+    #[test]
+    fn plans_shift_by_the_first_exponent() {
+        let mut plans = plan_volumes(5, VolumeScheme::Variable, 0).unwrap();
+        shift_plans(&mut plans, 10).unwrap();
+        // par2 create -f 10 -c 5: vol10+1, vol11+2, vol13+2.
+        assert_eq!(
+            volume_file_names("s", &plans, VolumeScheme::Variable),
+            ["s.vol10+1.par2", "s.vol11+2.par2", "s.vol13+2.par2"]
+        );
+        assert!(shift_plans(&mut plans, 65_531).is_err());
     }
 
     #[test]
     fn plans_are_consecutive() {
-        let plans = plan_volumes(20, VolumeScheme::Variable).unwrap();
+        let plans = plan_volumes(20, VolumeScheme::Variable, 0).unwrap();
         assert_eq!(plans[0], VolumePlan { first: 0, count: 1 });
         assert_eq!(
             plans[4],
@@ -271,7 +428,7 @@ mod tests {
     #[test]
     fn names_match_par2cmdline() {
         let names = |total, scheme| {
-            volume_file_names("x", &plan_volumes(total, scheme).unwrap())
+            volume_file_names("x", &plan_volumes(total, scheme, 0).unwrap(), scheme)
                 .into_iter()
                 .map(|n| {
                     n.trim_start_matches("x.")

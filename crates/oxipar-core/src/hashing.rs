@@ -1,6 +1,7 @@
 //! Hashing of input files: everything the File Description and IFSC packets need,
 //! computed in a single pass over the data.
 
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -171,7 +172,7 @@ impl WholeFileHasher {
     }
 
     /// Returns `(length, md5, md5_16k)`.
-    pub fn finish(self) -> (u64, Md5Hash, Md5Hash) {
+    pub fn finish(self) -> WholeHashes {
         (
             self.length,
             Md5Hash(self.full.finalize().into()),
@@ -180,8 +181,106 @@ impl WholeFileHasher {
     }
 }
 
+/// A message for a [`WholeFilePool`] worker.
+enum WholeJob {
+    /// The next bytes of file `.0`.
+    Data(usize, Arc<[u8]>),
+    /// File `.0` is complete.
+    End(usize),
+}
+
+/// What [`WholeFileHasher::finish`] returns: length, MD5 and MD5 of the first 16 KiB.
+pub type WholeHashes = (u64, Md5Hash, Md5Hash);
+
+/// Computes whole-file MD5s on background threads, one file per worker at a time.
+///
+/// The MD5 of one file is sequential, but different files can be hashed in parallel,
+/// and moving the work off the reading thread lets reading, slice hashing and
+/// encoding overlap with it. File `f` always goes to worker `f % workers`, so its
+/// bytes arrive in order.
+#[derive(Debug)]
+pub struct WholeFilePool {
+    senders: Vec<mpsc::SyncSender<WholeJob>>,
+    workers: Vec<thread::JoinHandle<Vec<(usize, WholeHashes)>>>,
+}
+
+impl std::fmt::Debug for WholeJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Data(file, data) => write!(f, "Data({file}, {} bytes)", data.len()),
+            Self::End(file) => write!(f, "End({file})"),
+        }
+    }
+}
+
+impl WholeFilePool {
+    /// Starts `threads` workers (at least 1). `queue` bounds the chunks waiting per
+    /// worker.
+    pub fn new(threads: usize, queue: usize) -> Self {
+        let mut senders = Vec::new();
+        let mut workers = Vec::new();
+        for _ in 0..threads.max(1) {
+            let (tx, rx) = mpsc::sync_channel::<WholeJob>(queue.max(1));
+            senders.push(tx);
+            workers.push(thread::spawn(move || {
+                let mut open: HashMap<usize, WholeFileHasher> = HashMap::new();
+                let mut done = Vec::new();
+                for job in rx {
+                    match job {
+                        WholeJob::Data(file, data) => open.entry(file).or_default().update(&data),
+                        WholeJob::End(file) => {
+                            done.push((file, open.remove(&file).unwrap_or_default().finish()));
+                        }
+                    }
+                }
+                done
+            }));
+        }
+        Self { senders, workers }
+    }
+
+    fn sender(&self, file: usize) -> Option<&mpsc::SyncSender<WholeJob>> {
+        self.senders.get(file % self.senders.len().max(1))
+    }
+
+    /// Feeds the next bytes of file `file`.
+    pub fn update(&self, file: usize, data: Arc<[u8]>) {
+        if let Some(tx) = self.sender(file) {
+            let _ = tx.send(WholeJob::Data(file, data));
+        }
+    }
+
+    /// Marks file `file` as complete.
+    pub fn end(&self, file: usize) {
+        if let Some(tx) = self.sender(file) {
+            let _ = tx.send(WholeJob::End(file));
+        }
+    }
+
+    /// Waits for the workers and returns the hashes of every ended file, indexed by
+    /// file number (`None` for numbers never ended).
+    pub fn finish(mut self) -> Vec<Option<WholeHashes>> {
+        self.senders.clear();
+        let mut out: Vec<Option<WholeHashes>> = Vec::new();
+        for worker in self.workers.drain(..) {
+            match worker.join() {
+                Ok(done) => {
+                    for (file, hashes) in done {
+                        if out.len() <= file {
+                            out.resize(file + 1, None);
+                        }
+                        out[file] = Some(hashes);
+                    }
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        out
+    }
+}
+
 /// A job for the slice hashing threads: a global slice number and its bytes.
-type SliceJob = (usize, Vec<u8>);
+type SliceJob = (usize, Arc<[u8]>);
 
 /// Computes slice checksums (MD5 and CRC32 of each zero-padded slice) on
 /// background threads, while the caller keeps reading.
@@ -233,6 +332,11 @@ impl SliceHasherPool {
 
     /// Queues slice number `index`. Blocks while the workers are far behind.
     pub fn submit(&mut self, index: usize, data: Vec<u8>) {
+        self.submit_shared(index, data.into());
+    }
+
+    /// Like [`SliceHasherPool::submit`], for data shared with other consumers.
+    pub fn submit_shared(&mut self, index: usize, data: Arc<[u8]>) {
         if let Some(jobs) = &self.jobs {
             if jobs.send((index, data)).is_ok() {
                 self.submitted += 1;

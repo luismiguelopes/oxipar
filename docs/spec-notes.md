@@ -232,6 +232,32 @@ Derived by running `par2 repair`; see `compare_repair` in
   backup left behind.
 - **Recovery slices used:** exactly as many as there are missing slices ("27
   recovery blocks will be used to repair").
+- **`-p`:** after a successful repair, or when nothing needed repairing (also
+  with `verify -p`), the PAR2 files are deleted, with the backups made by this
+  run. Older backups (`name.1` already there) are kept. Nothing is deleted when
+  repair is not possible.
+- **`-O`:** extra files are used only when they are a whole copy of a file of the
+  set; they are not searched for slices. The files of the set are searched as
+  usual.
+- **`-i`:** damaged files are repaired without a backup. When a file is missing,
+  par2cmdline 2.0.0 fails with exit 2 in this mode.
+
+## Creation options (observed, par2cmdline 2.0.0)
+
+- **`-l` (limited volumes):** with `L` the slice count of the largest input file,
+  the last `k` volumes hold exactly `L` slices, `k` being the largest number that
+  leaves at least `L` slices for the first volumes; those grow 1, 2, 4, ... as
+  usual, the last one partial. Example: 30 slices, `L = 7`: 1, 2, 4, 2, 7, 7, 7.
+- **Volume names with `-l`:** when the limit changes the layout, the first
+  exponent is padded to the width of the last volume's first exponent, not of the
+  total (100 slices, `L = 25`: `vol00+01` ... `vol75+25`). Otherwise the names are
+  those of the default layout.
+- **`-f N`:** exponents start at `N`; names are padded to the width of `N + count`.
+- **`-R`:** directories given are searched recursively; without `-R` they are
+  ignored. **`-L`:** symbolic links to files are followed; without it they are
+  skipped, also when given explicitly. Links to directories are never followed.
+- **`--redundancy-size`:** the number of slices it gives is not monotonic in the
+  size (2048 bytes: 1 slice; 2184 to 3072: none; 3276: 1), so oxipar leaves it out.
 
 ## Ambiguities found in the spec
 

@@ -56,7 +56,8 @@ pub use body::{
     UnicodeNamePacket,
 };
 pub use create::{
-    CreateError, CreateOptions, CreateReport, IndexSet, NewFile, Redundancy, Slicing, create_set,
+    CreateError, CreateOptions, CreateReport, IndexSet, InputFiles, NewFile, Redundancy, Slicing,
+    collect_inputs, create_set,
 };
 pub use encoder::RecoveryEncoder;
 pub use error::Error;

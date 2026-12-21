@@ -366,11 +366,68 @@ pub fn load_with_volumes(path: impl AsRef<Path>) -> Result<LoadResult, Error> {
 
 /// Loads exactly the given files, in order.
 pub fn load_files<P: AsRef<Path>>(paths: &[P]) -> Result<LoadResult, Error> {
+    // Scan the files in parallel, then add their packets in the order given, so the
+    // result does not depend on timing.
+    let paths: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, paths.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<Scanned, Error>>>> =
+        paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = paths.get(i) else { break };
+                    let scanned = scan_file(path);
+                    if let Ok(mut slot) = slots[i].lock() {
+                        *slot = Some(scanned);
+                    }
+                }
+            });
+        }
+    });
     let mut loader = SetLoader::new();
-    for path in paths {
-        loader.add_file(path)?;
+    for (path, slot) in paths.iter().zip(slots) {
+        let name = path.display().to_string();
+        let scanned = slot
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Err(Error::io(&name, std::io::ErrorKind::Other.into())))?;
+        let source = SourceId(loader.result.sources.len());
+        loader.result.sources.push(SourceInfo {
+            name,
+            len: scanned.len,
+            valid_packets: 0,
+            rejected_packets: 0,
+            skipped_bytes: 0,
+        });
+        for event in scanned.events {
+            loader.absorb(source, event);
+        }
     }
     Ok(loader.finish())
+}
+
+/// Every event of one scanned file.
+#[derive(Debug)]
+struct Scanned {
+    len: u64,
+    events: Vec<ScanEvent>,
+}
+
+fn scan_file(path: &Path) -> Result<Scanned, Error> {
+    let name = path.display().to_string();
+    let file = File::open(path).map_err(|e| Error::io(&name, e))?;
+    let scanner = PacketScanner::new(file).map_err(|e| Error::io(&name, e))?;
+    let len = scanner.stream_len();
+    let events = scanner
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Error::io(&name, e))?;
+    Ok(Scanned { len, events })
 }
 
 #[cfg(test)]

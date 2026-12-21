@@ -156,22 +156,27 @@ writing the 512 MiB file).
 
 ## Known limits and next steps
 
-- **Memory:** all `R` recovery slices are held in memory (`R x slice size`, e.g.
-  ~53 MB for 512 MiB at 10%), plus up to 64 MiB of buffered input.
-  par2cmdline-style passes under a memory limit (`-m`) are not implemented.
+- **Memory limit (Phase 8).** Creation holds the `R` recovery slices in memory
+  (`R x slice size`, e.g. ~53 MB for 512 MiB at 10%), repair `2 x m x slice size`.
+  When that exceeds the limit (`-m`, default half of the RAM), the work is split
+  into passes over byte ranges of the slices, as par2cmdline does: byte range
+  `[a, b)` of every output depends only on range `[a, b)` of every input. Creation
+  computes the first range while reading the files for their hashes, writes the
+  volumes with that range, and fills in each later range in place; the packet MD5s
+  are accumulated range by range and written last. Each extra pass rereads the
+  input in pieces of `b - a` bytes per slice.
 - **Hand-written shuffle kernels** (PSHUFB/TBL, as in ParPar and par2cmdline-turbo)
   were not needed to reach their speed on this machine. They might still help on
   CPUs where the autovectorised kernel is weaker, at the cost of more `unsafe`.
 - **AVX-512 and GFNI** builds could be added to `simd.rs` the same way as AVX2,
   but this machine cannot test them.
-- **Whole-file MD5** is sequential per file. With many files, files could be
-  hashed in parallel.
-- **Loading the set** is sequential: with many recovery volumes, each could be
-  scanned by its own thread (about 0.2 s of the 0.48 s for the 2000-file set).
-- **Repair memory:** the `m` partial sums, the `m` rebuilt slices and the
-  `m x 2m` matrix are in memory at once (about `3 x m x slice size`). A memory
-  limit with several passes belongs with `-m` (Phase 8).
-- **Repair reads the available slices twice**: once to compute `S`, once to write
-  the rebuilt files. The second read usually comes from the page cache.
+- **Loading the set** scans the PAR2 files in parallel (Phase 8) and merges their
+  packets in a fixed order.
+- **Repair** copies the available slices of the files it rebuilds during its first
+  pass, writes the recomputed ranges in place, then rereads each rebuilt file for
+  its MD5 (usually from the page cache).
+- **Whole-file MD5s** in creation run on worker threads (files spread over up to 4
+  workers), overlapping with reading and encoding. With many small files the
+  encoder, not hashing, sets the pace.
 - **Verification memory:** each thread holds about two slices plus 8 MiB, and the
   thread count is capped so all of them stay under 1 GiB.
