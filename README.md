@@ -11,8 +11,8 @@ oxipar aims to fill.
 
 ## Status
 
-**Creation, verification and repair are complete. No release has been made yet:**
-version 0.1.0 is being prepared (see [CHANGELOG.md](https://github.com/luismiguelopes/oxipar/blob/main/CHANGELOG.md)).
+**Creation, verification and repair are complete.** The first release, 0.1.0, is
+out (see [CHANGELOG.md](https://github.com/luismiguelopes/oxipar/blob/main/CHANGELOG.md)).
 `oxipar create` writes
 the index `.par2` and the recovery volumes. par2cmdline verifies and repairs with
 them, and for the same input and options the files are byte-identical to
@@ -41,7 +41,7 @@ with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 | 6 | `oxipar verify` (own implementation) | done |
 | 7 | `oxipar repair` | done |
 | 8 | Memory limit, recursion, more par2cmdline options, large sets, Linux testing | done |
-| 9 | Publication: crates.io, release binaries, CI on Linux, macOS and Windows | in progress |
+| 9 | Publication: crates.io, release binaries, CI on Linux, macOS and Windows | done |
 | 10 | PAR3, once the specification is final | later |
 
 ## Layout
@@ -56,17 +56,20 @@ with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 
 ## Installation
 
-Until the first release, build from source with a Rust toolchain (1.87 or later):
+Prebuilt binaries for Linux (static, x86-64 and aarch64), macOS (universal) and
+Windows (x86-64 and aarch64) are attached to each
+[GitHub release](https://github.com/luismiguelopes/oxipar/releases), with SHA-256
+checksums. Unpack the archive and put `oxipar` (or `oxipar.exe`) somewhere on your
+`PATH`.
+
+With a Rust toolchain (1.87 or later), from crates.io:
 
 ```sh
-cargo install --git https://github.com/luismiguelopes/oxipar oxipar
+cargo install oxipar
 ```
 
-From version 0.1.0 on, prebuilt binaries for Linux (static, x86-64 and aarch64),
-macOS (universal) and Windows (x86-64 and aarch64) will be attached to each
-[GitHub release](https://github.com/luismiguelopes/oxipar/releases), with SHA-256
-checksums, and `cargo install oxipar` will install from crates.io. The library is
-the `oxipar-core` crate.
+The library is published as [`oxipar-core`](https://crates.io/crates/oxipar-core)
+([documentation](https://docs.rs/oxipar-core)).
 
 ## Usage
 
