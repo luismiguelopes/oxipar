@@ -3,8 +3,8 @@
 //!
 //! This is the simple, table-driven reference implementation. Addition is XOR.
 //! Multiplication uses log/antilog tables, and bulk multiply-accumulate over a slice
-//! uses two 256-entry tables per factor. SIMD versions will come in a later phase
-//! and must match this one exactly.
+//! uses two 256-entry tables per factor. The fast encoder (`encoder.rs`) must match
+//! it exactly: it is tested against `recovery::ReferenceEncoder`, built on these tables.
 
 use std::sync::LazyLock;
 

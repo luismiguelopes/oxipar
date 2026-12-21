@@ -6,8 +6,7 @@ A pure-Rust implementation of **PAR2** (Parity Volume Set 2.0): one fast executa
 (SIMD and multi-threaded) that creates, verifies and repairs PAR2 sets, compatible
 with [par2cmdline](https://github.com/Parchive/par2cmdline).
 
-Existing Rust crates can verify and repair PAR2 sets. Creation is the gap
-oxipar aims to fill.
+Other Rust crates can verify and repair PAR2 sets; oxipar also creates them.
 
 ## Status
 
@@ -31,18 +30,8 @@ par2cmdline and par2cmdline-turbo.
 three lines that pick an AVX2 build of the safe encoder kernel at run time. Building
 with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 
-| Phase | Scope | State |
-|------:|-------|-------|
-| 1 | Workspace, packet parser, `oxipar inspect` | done |
-| 2 | MD5/CRC32 hashing, Main/FileDesc/IFSC/Creator generation | done |
-| 3 | GF(2^16) arithmetic and recovery slice generation | done |
-| 4 | Cross-validation against par2cmdline | done |
-| 5 | Multi-threading, vectorised encoder, run-time AVX2, benchmarks | done |
-| 6 | `oxipar verify` (own implementation) | done |
-| 7 | `oxipar repair` | done |
-| 8 | Memory limit, recursion, more par2cmdline options, large sets, Linux testing | done |
-| 9 | Publication: crates.io, release binaries, CI on Linux, macOS and Windows | done |
-| 10 | PAR3, once the specification is final | later |
+Next: progress reporting and cancellation in the library, for integrations. PAR3
+will follow once its specification is final.
 
 ## Layout
 
@@ -56,11 +45,20 @@ with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 
 ## Installation
 
+With [Homebrew](https://brew.sh) on macOS or Linux:
+
+```sh
+brew tap luismiguelopes/oxipar
+brew install oxipar
+```
+
 Prebuilt binaries for Linux (static, x86-64 and aarch64), macOS (universal) and
 Windows (x86-64 and aarch64) are attached to each
 [GitHub release](https://github.com/luismiguelopes/oxipar/releases), with SHA-256
 checksums. Unpack the archive and put `oxipar` (or `oxipar.exe`) somewhere on your
-`PATH`.
+`PATH`. The macOS binary is not signed, so a copy downloaded with a browser is
+blocked by Gatekeeper at first; clear the flag with
+`xattr -d com.apple.quarantine oxipar` (Homebrew and `cargo install` do not need this).
 
 With a Rust toolchain (1.87 or later), from crates.io:
 

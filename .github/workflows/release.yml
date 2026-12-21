@@ -180,6 +180,7 @@ jobs:
         run: |
           awk -v v="$VERSION" '
             /^## \[/ { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } }
+            /^\[[^]]+\]: / { next }
             found { print }
           ' CHANGELOG.md > notes.md
           cat notes.md

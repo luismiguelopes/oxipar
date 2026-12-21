@@ -1,0 +1,127 @@
+name: Benchmarks
+
+# Run by hand: creation and repair benchmarks on Arm runners, oxipar against
+# par2cmdline and par2cmdline-turbo on the same machine. Results go to the job
+# summary and to an artifact; they are copied into docs/performance.md by hand.
+#
+# Shared CI runners are noisy: compare tools within one run, not across runs.
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: "Input sizes in MiB for the creation benchmark"
+        default: "100 512"
+      repair_size:
+        description: "Input size in MiB for the repair benchmark"
+        default: "512"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TURBO_VERSION: 1.5.0
+
+jobs:
+  bench:
+    name: bench (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS, Apple silicon
+            os: macos-latest
+            turbo: macos-arm64
+            turbo_sha256: d016436356ef706c50ad5a4ee6316eef8138ab8d8177732ab97b9c2ad95b0990
+          - name: Linux, aarch64
+            os: ubuntu-24.04-arm
+            turbo: linux-arm64
+            turbo_sha256: 3afb2f0b319fc4e6353c6d4261994757cbe3189f968a72420b4ba1d63f9c9a70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      # par2cmdline 2.0.0 as users get it: Homebrew on macOS (built without
+      # OpenMP, so single-threaded), and on Linux built from the v2.0.0 tag with
+      # GCC and OpenMP, as in the CI cross-validation job.
+      - name: par2cmdline 2.0.0 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install par2
+          mkdir -p "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: par2cmdline 2.0.0 (Linux)
+        if: runner.os == 'Linux'
+        env:
+          PAR2_COMMIT: 747d1a441cf7ded97bd26ab9db06cb0909f8f2d8
+        run: |
+          git -c advice.detachedHead=false clone -q --depth 1 --branch v2.0.0 \
+            https://github.com/Parchive/par2cmdline "$RUNNER_TEMP/par2cmdline"
+          cd "$RUNNER_TEMP/par2cmdline"
+          test "$(git rev-parse HEAD)" = "$PAR2_COMMIT"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(nproc)"
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp build/par2 "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # The official release binary, checked against its SHA-256.
+      - name: par2cmdline-turbo
+        env:
+          TURBO: ${{ matrix.turbo }}
+          TURBO_SHA256: ${{ matrix.turbo_sha256 }}
+        run: |
+          zip="par2cmdline-turbo-$TURBO_VERSION-$TURBO.zip"
+          curl -fsSL -o "$RUNNER_TEMP/$zip" \
+            "https://github.com/animetosho/par2cmdline-turbo/releases/download/v$TURBO_VERSION/$zip"
+          echo "$TURBO_SHA256  $RUNNER_TEMP/$zip" | shasum -a 256 -c -
+          unzip -q -d "$RUNNER_TEMP/turbo" "$RUNNER_TEMP/$zip"
+          install -m 755 "$RUNNER_TEMP/turbo/par2" "$RUNNER_TEMP/bin/par2cmdline-turbo"
+
+      - name: Machine and tools
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo
+            echo '```'
+            if [ "$RUNNER_OS" = macOS ]; then
+              sysctl -n machdep.cpu.brand_string
+              echo "$(sysctl -n hw.physicalcpu) cores, $(( $(sysctl -n hw.memsize) / 1073741824 )) GiB"
+            else
+              lscpu | grep -E '^(Model name|Vendor ID|CPU\(s\)|Flags)' || true
+              free -g | sed -n 2p
+            fi
+            rustc --version
+            par2 --version 2>&1 | head -n 1
+            par2cmdline-turbo --version 2>&1 | head -n 1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build
+        run: cargo build --release --locked -p oxipar
+
+      - name: Creation benchmark
+        env:
+          SIZES: ${{ inputs.sizes }}
+        run: |
+          # shellcheck disable=SC2086 # SIZES is a list of numbers
+          scripts/bench.sh $SIZES | tee bench-create.txt
+          { echo; echo "Creation (best of 3):"; echo '```'; cat bench-create.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Repair benchmark
+        env:
+          REPAIR_SIZE: ${{ inputs.repair_size }}
+        run: |
+          scripts/bench-repair.sh "$REPAIR_SIZE" | tee bench-repair.txt
+          { echo; echo "Repair (best of 2):"; echo '```'; cat bench-repair.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ matrix.turbo }}
+          path: bench-*.txt
