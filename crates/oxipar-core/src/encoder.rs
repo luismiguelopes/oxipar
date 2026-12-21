@@ -35,6 +35,15 @@ fn encode_chunks(outputs: &mut [u16], inputs: &[u16], stride: usize, factors: &[
     encode_chunks_generic(outputs, inputs, stride, factors);
 }
 
+/// Name of the kernel build the encoder uses on this CPU: `"avx2"` (x86-64 with
+/// AVX2, `simd` feature on) or `"generic"`.
+pub fn kernel_name() -> &'static str {
+    #[cfg(feature = "simd")]
+    return crate::simd::kernel_name();
+    #[cfg(not(feature = "simd"))]
+    "generic"
+}
+
 /// Words (u16) per chunk: 256 bytes. Small enough that the 64 nibble multiples
 /// (16 KiB) fit twice in a 32 KiB L1 cache, for two hyper-threads.
 pub(crate) const WORDS: usize = 128;

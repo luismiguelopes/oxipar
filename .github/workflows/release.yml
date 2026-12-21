@@ -1,0 +1,185 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds the binaries and creates a *draft* GitHub release with
+# them and their SHA-256 checksums. Publishing the draft is done by hand.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check the tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Tag matches the crate version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          grep -q "^## \[$version\]" CHANGELOG.md || {
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Static Linux binaries (musl), built natively.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          # One binary for Intel and Apple silicon Macs.
+          - { target: universal-apple-darwin, os: macos-latest }
+          # Windows, with the C runtime linked statically.
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest }
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          case "$TARGET" in
+            universal-apple-darwin)
+              rustup target add aarch64-apple-darwin x86_64-apple-darwin ;;
+            *)
+              rustup target add "$TARGET" ;;
+          esac
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            sudo apt-get update
+            sudo apt-get install -y musl-tools
+          fi
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "$TARGET" = universal-apple-darwin ]; then
+            for t in aarch64-apple-darwin x86_64-apple-darwin; do
+              cargo build --profile dist --locked -p oxipar --target "$t"
+            done
+            mkdir -p "target/$TARGET/dist"
+            lipo -create -output "target/$TARGET/dist/oxipar" \
+              target/aarch64-apple-darwin/dist/oxipar \
+              target/x86_64-apple-darwin/dist/oxipar
+            lipo -info "target/$TARGET/dist/oxipar"
+          else
+            if [[ "$TARGET" == *-windows-msvc ]]; then
+              export RUSTFLAGS="-C target-feature=+crt-static"
+            fi
+            cargo build --profile dist --locked -p oxipar --target "$TARGET"
+          fi
+
+      - name: Check the binary
+        shell: bash
+        run: |
+          exe="target/$TARGET/dist/oxipar"
+          [[ "$TARGET" == *-windows-msvc ]] && exe="$exe.exe"
+          file "$exe" || true
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            # A static binary has no program interpreter.
+            if readelf -l "$exe" | grep -q INTERP; then
+              echo "::error::$exe is not statically linked"
+              exit 1
+            fi
+          fi
+          # Run it where the runner can: create, damage, verify, repair.
+          if [ "$TARGET" != aarch64-pc-windows-msvc ]; then
+            "$exe" --version
+            dir=$(mktemp -d)
+            head -c 3000000 /dev/urandom > "$dir/data.bin"
+            cp "$dir/data.bin" "$dir/orig.bin"
+            "$exe" create -q -r 10 "$dir/set.par2" "$dir/data.bin"
+            printf 'damage' | dd of="$dir/data.bin" bs=1 seek=100000 conv=notrunc 2>/dev/null
+            status=0; "$exe" verify -q "$dir/set.par2" || status=$?
+            [ "$status" = 1 ] || { echo "::error::verify exited with $status, expected 1"; exit 1; }
+            "$exe" repair -q "$dir/set.par2"
+            cmp "$dir/data.bin" "$dir/orig.bin"
+          fi
+
+      - name: Archive
+        id: archive
+        shell: bash
+        run: |
+          name="oxipar-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          if [[ "$TARGET" == *-windows-msvc ]]; then
+            cp "target/$TARGET/dist/oxipar.exe" "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+            echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            cp "target/$TARGET/dist/oxipar" "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ steps.archive.outputs.file }}
+          if-no-files-found: error
+
+  release:
+    name: draft release
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="$VERSION" '
+            /^## \[/ { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          cat notes.md
+      - name: Create the draft release
+        run: |
+          gh release create "$TAG" dist/* \
+            --draft --verify-tag \
+            --title "oxipar $VERSION" \
+            --notes-file notes.md

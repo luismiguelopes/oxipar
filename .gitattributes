@@ -1,0 +1,3 @@
+# Test fixtures are checked by MD5: never convert line endings.
+tests/fixtures/** -text
+*.par2 binary

@@ -1,10 +1,15 @@
 [package]
 name = "oxipar-core"
-description = "PAR2 (Parity Volume Set 2.0) format library: parsing, and later creation, verification and repair"
+description = "PAR2 (Parity Volume Set 2.0) library: parse, create, verify and repair recovery sets"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["par2", "parchive", "reed-solomon", "parity", "recovery"]
+categories = ["encoding", "filesystem", "algorithms"]
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
 
 [features]
 default = ["simd"]
@@ -16,6 +21,9 @@ simd = []
 md-5.workspace = true
 crc32fast.workspace = true
 thiserror.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

@@ -13,7 +13,7 @@
 //!   when par2cmdline repairs, oxipar must restore every file too. Run them with:
 //!
 //!   ```sh
-//!   OXIPAR_CROSSVAL_CASES=500 cargo test -p oxipar-cli --test crossval -- --ignored
+//!   OXIPAR_CROSSVAL_CASES=500 cargo test -p oxipar --test crossval -- --ignored
 //!   ```
 
 use std::path::{Path, PathBuf};

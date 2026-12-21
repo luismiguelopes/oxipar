@@ -199,7 +199,7 @@ pub type WholeHashes = (u64, Md5Hash, Md5Hash);
 /// encoding overlap with it. File `f` always goes to worker `f % workers`, so its
 /// bytes arrive in order.
 #[derive(Debug)]
-pub struct WholeFilePool {
+pub(crate) struct WholeFilePool {
     senders: Vec<mpsc::SyncSender<WholeJob>>,
     workers: Vec<thread::JoinHandle<Vec<(usize, WholeHashes)>>>,
 }
@@ -289,7 +289,7 @@ type SliceJob = (usize, Arc<[u8]>);
 /// MD5 of the whole file is inherently sequential and stays with the caller (see
 /// [`WholeFileHasher`]).
 #[derive(Debug)]
-pub struct SliceHasherPool {
+pub(crate) struct SliceHasherPool {
     jobs: Option<mpsc::SyncSender<SliceJob>>,
     results: mpsc::Receiver<(usize, SliceChecksum)>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -331,11 +331,13 @@ impl SliceHasherPool {
     }
 
     /// Queues slice number `index`. Blocks while the workers are far behind.
+    #[cfg(test)]
     pub fn submit(&mut self, index: usize, data: Vec<u8>) {
         self.submit_shared(index, data.into());
     }
 
-    /// Like [`SliceHasherPool::submit`], for data shared with other consumers.
+    /// Queues slice number `index`, shared with other consumers. Blocks while the
+    /// workers are far behind.
     pub fn submit_shared(&mut self, index: usize, data: Arc<[u8]>) {
         if let Some(jobs) = &self.jobs {
             if jobs.send((index, data)).is_ok() {

@@ -292,3 +292,47 @@ fn full_hash_and_rename_only() {
     assert!(whole.extras[0].matches.is_some());
     assert_eq!(all.available_slices(), whole.available_slices() + 2);
 }
+
+/// Repeating data: after a damaged region, a window can match some slice at the
+/// wrong offset, and the search then jumps from match to match past the real
+/// slices. Every slice untouched by the damage must still be found, in place.
+#[test]
+fn periodic_data_after_damage() {
+    let tmp = TempDir::new("periodic");
+    let original: Vec<u8> = (0..60 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let path = tmp.path().join("p.bin");
+    std::fs::write(&path, &original).unwrap();
+    let options = CreateOptions {
+        slicing: Slicing::Size(SLICE),
+        redundancy: Redundancy::Count(4),
+        ..CreateOptions::default()
+    };
+    create_set(&tmp.path().join("set.par2"), &[path], &options).unwrap();
+    let damage = 12_500..15_000;
+    edit(tmp.path(), "p.bin", |d| d[damage.clone()].fill(0xAA));
+
+    let loaded = load_with_volumes(tmp.path().join("set.par2")).unwrap();
+    let set = loaded.primary_set().unwrap();
+    let options = VerifyOptions {
+        base_dir: tmp.path().to_path_buf(),
+        threads: Some(2),
+        ..VerifyOptions::default()
+    };
+    let report = verify_set(set, &options).unwrap();
+    let data = std::fs::read(tmp.path().join("p.bin")).unwrap();
+    for (g, loc) in report.slices.iter().enumerate() {
+        let start = g * SLICE as usize;
+        let expected = &original[start..start + SLICE as usize];
+        match loc {
+            Some(loc) => {
+                let at = loc.offset as usize;
+                assert_eq!(&data[at..at + SLICE as usize], expected, "slice {g}");
+            }
+            None => assert!(
+                start < damage.end && damage.start < start + SLICE as usize,
+                "intact slice {g} not found"
+            ),
+        }
+    }
+    assert_eq!(report.outcome(), Outcome::RepairPossible);
+}

@@ -1,0 +1,28 @@
+[package]
+name = "oxipar"
+description = "Fast PAR2 (Parchive) tool: create, verify and repair recovery sets, compatible with par2cmdline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["par2", "parchive", "reed-solomon", "parity", "recovery"]
+categories = ["command-line-utilities", "filesystem"]
+include = ["src/**", "Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[[bin]]
+name = "oxipar"
+path = "src/main.rs"
+
+[features]
+default = ["simd"]
+# Run-time choice of an AVX2 build of the encoder kernel (see oxipar-core).
+simd = ["oxipar-core/simd"]
+
+[dependencies]
+oxipar-core.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

@@ -198,7 +198,7 @@ were derived by comparing the output of par2cmdline for many option combinations
 ## Verification (observed, par2cmdline 2.0.0)
 
 Derived by running `par2 verify` on damaged copies of a set; see the cross-validation
-tests in `crates/oxipar-cli/tests/crossval.rs`.
+tests in `crates/oxipar/tests/crossval.rs`.
 
 - **Exit codes:** 0 all files correct; 1 repair possible (also when every slice is
   found but a file must be rebuilt, e.g. shifted or extended); 2 repair not
@@ -220,7 +220,7 @@ tests in `crates/oxipar-cli/tests/crossval.rs`.
 ## Repair (observed, par2cmdline 2.0.0)
 
 Derived by running `par2 repair`; see `compare_repair` in
-`crates/oxipar-cli/tests/crossval.rs`.
+`crates/oxipar/tests/crossval.rs`.
 
 - **Exit codes:** 0 when the repair succeeds, and also when nothing needed
   repairing; 2 when repair is not possible (nothing is changed).

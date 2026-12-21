@@ -476,6 +476,44 @@ fn scan_ends(
     Ok(found)
 }
 
+/// Checks the full-size slices `first..first + count` of a file of the set at their
+/// original offsets, except those in `skip`.
+///
+/// The rolling search jumps one slice ahead after every match. When data repeats
+/// (a periodic pattern, runs of equal slices), a window that matches one slice at
+/// the wrong offset can start a chain of such matches that steps over the real
+/// slices, intact at their own offsets. This finds them again.
+fn check_in_place(
+    path: &Path,
+    ctx: &Context,
+    length: u64,
+    first: usize,
+    count: usize,
+    skip: &HashSet<usize>,
+) -> io::Result<Vec<(usize, u64)>> {
+    let l = ctx.slice_len;
+    let mut found = Vec::new();
+    let mut file = None;
+    for k in 0..count {
+        let g = first + k;
+        let offset = k as u64 * l as u64;
+        let slice = &ctx.slices[g];
+        let Some(sum) = slice.sum else { continue };
+        if skip.contains(&g) || slice.data_len != l as u64 || offset + l as u64 > length {
+            continue;
+        }
+        let file = match &mut file {
+            Some(f) => f,
+            None => file.insert(File::open(path)?),
+        };
+        let data = read_at(file, offset, l)?;
+        if crc32fast::hash(&data) == sum.crc32 && crate::hash::md5(&data) == sum.md5 {
+            found.push((g, offset));
+        }
+    }
+    Ok(found)
+}
+
 /// Checks that a stored name is a safe relative path, and turns it into a path
 /// under `base`.
 fn target_path(base: &Path, name: &str) -> Result<PathBuf, &'static str> {
@@ -858,6 +896,26 @@ fn verify_with_segments(
             None => {
                 errors[input].get_or_insert("internal error: work not done".to_owned());
             }
+        }
+    }
+
+    // Slices of a file of the set not found anywhere in it: also try them in place.
+    for (i, input) in inputs.iter().enumerate() {
+        let Some(t) = input.own else { continue };
+        let Some(first) = targets[t].first_slice else {
+            continue;
+        };
+        if errors[i].is_some() || !by_slices[t] {
+            continue;
+        }
+        let seen: HashSet<usize> = found[i].iter().map(|&(g, _)| g).collect();
+        let count = targets[t].report.slice_count as usize;
+        if (first..first + count).all(|g| seen.contains(&g)) {
+            continue;
+        }
+        match check_in_place(&input.path, &ctx, input.length, first, count, &seen) {
+            Ok(more) => found[i].extend(more),
+            Err(e) => errors[i] = Some(e.to_string()),
         }
     }
 

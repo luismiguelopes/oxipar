@@ -20,7 +20,7 @@ impl TempDir {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("oxipar-cli-{tag}-{}-{seq}", std::process::id()));
+            std::env::temp_dir().join(format!("oxipar-test-{tag}-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         for f in ["random.bin", "small.txt", "sub/notes.txt"] {
             std::fs::copy(fixtures().join("basic").join(f), dir.join(f)).unwrap();

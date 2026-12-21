@@ -1,27 +1,60 @@
 //! # oxipar-core
 //!
-//! A pure-Rust implementation of the PAR2 (Parity Volume Set 2.0) format.
-//!
-//! It parses packets, aggregates them into recovery sets, creates new sets (the index
-//! file and the recovery volumes), verifies the protected files and repairs them.
+//! A pure-Rust implementation of the PAR2 (Parity Volume Set 2.0) format: it parses
+//! recovery sets, creates them (the index file and the recovery volumes), verifies
+//! the protected files and repairs them. For the same files and options, the sets
+//! it writes are byte-identical to par2cmdline's, except for the Creator packet.
 //!
 //! ```no_run
-//! # fn main() -> Result<(), oxipar_core::Error> {
-//! let result = oxipar_core::load_with_volumes("archive.par2")?;
-//! if let Some(set) = result.primary_set() {
-//!     println!("set {} has {} recovery slices", set.id, set.recovery_slices.len());
+//! use std::path::{Path, PathBuf};
+//! use oxipar_core::{
+//!     CreateOptions, Outcome, Redundancy, RepairOptions, VerifyOptions, create_set,
+//!     load_with_volumes, repair_set, verify_set,
+//! };
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! // Create archive.par2 and its recovery volumes, with 10% redundancy.
+//! let options = CreateOptions {
+//!     redundancy: Redundancy::Percent(10),
+//!     ..CreateOptions::default()
+//! };
+//! create_set(Path::new("archive.par2"), &[PathBuf::from("data.bin")], &options)?;
+//!
+//! // Later: load the set, verify the files, and repair them if needed.
+//! let loaded = load_with_volumes("archive.par2")?;
+//! for issue in &loaded.issues {
+//!     eprintln!("{} @ {}: {}", loaded.source_name(issue.source), issue.offset, issue.kind);
 //! }
-//! for issue in &result.issues {
-//!     eprintln!("{} @ {}: {}", result.source_name(issue.source), issue.offset, issue.kind);
+//! let set = loaded.primary_set().ok_or("no recovery set found")?;
+//! let options = VerifyOptions { base_dir: ".".into(), ..VerifyOptions::default() };
+//! let report = verify_set(set, &options)?;
+//! if report.outcome() == Outcome::RepairPossible {
+//!     repair_set(&loaded, set, &report, &RepairOptions::default())?;
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! The parser is designed for damaged input. Packets are located by their magic
-//! wherever they are, every packet's MD5 is checked, and damaged packets are
-//! reported and skipped without stopping the scan. Recovery slice data is never
-//! loaded into memory: only its location is recorded.
+//! ## Overview
+//!
+//! - Loading: [`load_with_volumes`] reads a `.par2` file and its recovery volumes
+//!   into a [`LoadResult`] of [`RecoverySet`]s. The parser is designed for damaged
+//!   input: packets are located by their magic wherever they are, every packet's
+//!   MD5 is checked, and damaged packets are reported and skipped without stopping
+//!   the scan. Recovery slice data is never loaded into memory, only its location.
+//! - Creation: [`create_set`], with [`CreateOptions`].
+//! - Verification: [`verify_set`] searches the files, and any extra files, for
+//!   slices at any offset and returns a [`VerifyReport`].
+//! - Repair: [`repair_set`] rebuilds damaged and missing files from that report.
+//! - Building blocks: the packet format ([`packet`], [`body`], [`scanner`]),
+//!   hashing ([`hashing`]), GF(2^16) arithmetic ([`gf16`]) and the Reed-Solomon
+//!   encoder ([`encoder`], [`recovery`]).
+//!
+//! ## Features
+//!
+//! - `simd` (default): on x86-64, an AVX2 build of the encoder kernel is chosen at
+//!   run time. This is the only `unsafe` code of the crate. Without the feature,
+//!   the crate is built with `forbid(unsafe_code)`.
 
 // `unsafe` is forbidden, except in the `simd` module when the `simd` feature is on.
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
@@ -47,7 +80,7 @@ pub mod repair;
 pub mod scanner;
 mod set;
 #[cfg(feature = "simd")]
-pub mod simd;
+mod simd;
 pub mod verify;
 mod volume;
 

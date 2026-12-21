@@ -40,7 +40,7 @@ pub(crate) fn encode_chunks(
 }
 
 /// Name of the kernel build the encoder uses on this CPU: `"avx2"` or `"generic"`.
-pub fn kernel_name() -> &'static str {
+pub(crate) fn kernel_name() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         return "avx2";
