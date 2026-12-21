@@ -49,8 +49,12 @@ With [Homebrew](https://brew.sh) on macOS or Linux:
 
 ```sh
 brew tap luismiguelopes/oxipar
+brew trust --formula luismiguelopes/oxipar/oxipar
 brew install oxipar
 ```
+
+Homebrew loads formulae from taps outside its own only once you trust them; the
+second line trusts this one formula.
 
 Prebuilt binaries for Linux (static, x86-64 and aarch64), macOS (universal) and
 Windows (x86-64 and aarch64) are attached to each

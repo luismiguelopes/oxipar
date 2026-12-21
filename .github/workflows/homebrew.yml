@@ -92,6 +92,8 @@ jobs:
             eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           fi
           brew tap luismiguelopes/oxipar
+          # Homebrew loads formulae from other taps only once they are trusted.
+          brew trust --formula luismiguelopes/oxipar/oxipar
           brew install oxipar
           brew test oxipar
           oxipar --version | tee version.txt
