@@ -86,7 +86,8 @@ impl Rng {
                 ];
                 let mut out = Vec::with_capacity(n + 16);
                 while out.len() < n {
-                    out.extend_from_slice(self.pick(&words));
+                    let word = *self.pick::<&[u8]>(&words);
+                    out.extend_from_slice(word);
                 }
                 out.truncate(n);
                 out
