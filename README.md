@@ -162,10 +162,11 @@ Differences from `par2 verify`:
   and may call a set unrepairable that is not.
 - When every File Description packet is missing, par2cmdline exits with 6 (I/O
   error); oxipar exits with 4 (critical packets missing).
-- Every slice of a file of the set that was not found anywhere in it is also checked
-  at its original offset. In data that repeats (a periodic pattern), the search
-  after a damaged region can lock on to matches at the wrong offsets and step over
-  intact slices; par2cmdline may then count fewer slices than are really there.
+- Slices still missing after the search are looked for again at every offset of
+  the damaged and extra files. In data that repeats (zeros, periodic patterns,
+  repeated blocks), the search can lock on to matches at the wrong offsets and step
+  over slices that are there; par2cmdline then counts fewer slices than oxipar, and
+  may call a set unrepairable that oxipar repairs.
 - The output text is oxipar's own; on random data, the verdict, the counts and the
   exit code match.
 
@@ -201,7 +202,8 @@ cargo test --workspace --no-default-features   # without the only unsafe module
 cargo +nightly fuzz run parse_packets          # optional, needs cargo-fuzz
 
 # Slow differential tests against par2cmdline: random files and options for create
-# (including -l, -f and a low memory limit), random damage for verify and repair
+# (including -l, -f and a low memory limit), random damage for verify and repair,
+# on random data and on structured data (zeros, periods, repeated blocks, text)
 OXIPAR_CROSSVAL_CASES=500 cargo test --release -p oxipar --test crossval -- --ignored
 ```
 

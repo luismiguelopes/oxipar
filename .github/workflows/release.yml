@@ -2,9 +2,13 @@ name: Release
 
 # Pushing a tag vX.Y.Z builds the binaries and creates a *draft* GitHub release with
 # them and their SHA-256 checksums. Publishing the draft is done by hand.
+#
+# Run by hand (workflow_dispatch), it builds and checks the same binaries and keeps
+# them as artifacts of the run, without creating a release: a test of the workflow.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,9 +30,10 @@ jobs:
         name: Tag matches the crate version
         env:
           TAG: ${{ github.ref_name }}
+          IS_TAG: ${{ github.ref_type == 'tag' }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ "v$version" != "$TAG" ]; then
+          if [ "$IS_TAG" = true ] && [ "v$version" != "$TAG" ]; then
             echo "::error::tag $TAG does not match version $version in Cargo.toml"
             exit 1
           fi
@@ -149,6 +154,7 @@ jobs:
   release:
     name: draft release
     needs: [check, build]
+    if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

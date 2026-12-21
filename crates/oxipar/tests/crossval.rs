@@ -10,7 +10,9 @@
 //!   options (including `-l`, `-f`, and a low memory limit for oxipar), where
 //!   oxipar's output must be byte-identical to par2cmdline's except for the Creator
 //!   packet; and random damage, where both must verify alike and,
-//!   when par2cmdline repairs, oxipar must restore every file too. Run them with:
+//!   when par2cmdline repairs, oxipar must restore every file too. The damage
+//!   tests run on random data and on structured data (zeros, periods, repeated
+//!   blocks, text, near-copies), where oxipar may find more slices. Run them with:
 //!
 //!   ```sh
 //!   OXIPAR_CROSSVAL_CASES=500 cargo test -p oxipar --test crossval -- --ignored
@@ -42,6 +44,98 @@ impl Rng {
 
     fn bytes(&mut self, n: usize) -> Vec<u8> {
         (0..n).map(|_| self.next() as u8).collect()
+    }
+
+    /// `n` bytes with the patterns real files have and random data lacks: zeros,
+    /// a constant byte, short periods, blocks repeated every slice (whole slices
+    /// that are equal), text, sparse data, and near-copies of one block. These
+    /// make the slice search meet many equal or wrongly-placed matches.
+    fn structured(&mut self, n: usize, slice: usize) -> Vec<u8> {
+        let period = |rng: &mut Rng, p: usize| -> Vec<u8> {
+            let pattern = rng.bytes(p.max(1));
+            pattern.iter().copied().cycle().take(n).collect()
+        };
+        match self.below(9) {
+            0 => vec![0; n],
+            1 => vec![self.next() as u8; n],
+            2 => {
+                let p = 1 + self.below(700) as usize;
+                period(self, p)
+            }
+            3 => {
+                // Periods tied to the slice size: whole slices repeat, or slices
+                // repeat with a shift.
+                let p = match self.below(4) {
+                    0 => slice,
+                    1 => 2 * slice,
+                    2 => slice / 2,
+                    _ => slice + 1 + self.below(8) as usize,
+                };
+                period(self, p)
+            }
+            4 => {
+                let words: [&[u8]; 8] = [
+                    b"the ",
+                    b"data ",
+                    b"archive ",
+                    b"of ",
+                    b"parity ",
+                    b"\n",
+                    b"slice ",
+                    b"0000 ",
+                ];
+                let mut out = Vec::with_capacity(n + 16);
+                while out.len() < n {
+                    out.extend_from_slice(self.pick(&words));
+                }
+                out.truncate(n);
+                out
+            }
+            5 => {
+                // Sparse: zeros with a few random runs.
+                let mut out = vec![0; n];
+                for _ in 0..=self.below(6) {
+                    if n == 0 {
+                        break;
+                    }
+                    let at = self.below(n as u64) as usize;
+                    let len = (1 + self.below(3 * slice as u64) as usize).min(n - at);
+                    let run = self.bytes(len);
+                    out[at..at + len].copy_from_slice(&run);
+                }
+                out
+            }
+            6 => {
+                // Random with long runs of zeros.
+                let mut out = self.bytes(n);
+                for _ in 0..=self.below(4) {
+                    if n == 0 {
+                        break;
+                    }
+                    let at = self.below(n as u64) as usize;
+                    let len = (self.below(4 * slice as u64) as usize).min(n - at);
+                    out[at..at + len].fill(0);
+                }
+                out
+            }
+            7 => {
+                // One random block repeated, each copy with a few bytes changed.
+                let block = 1 + self.below(3 * slice as u64) as usize;
+                let base = self.bytes(block);
+                let mut out = Vec::with_capacity(n + block);
+                while out.len() < n {
+                    let mut copy = base.clone();
+                    if self.below(2) == 0 {
+                        let i = self.below(block as u64) as usize;
+                        copy[i] ^= 1 + self.below(255) as u8;
+                    }
+                    out.extend(copy);
+                }
+                out.truncate(n);
+                out
+            }
+            _ => self.bytes(n),
+        }
     }
 }
 
@@ -608,6 +702,49 @@ fn verify_corruption_renames_and_damaged_volumes() {
 
 /// Applies one random kind of damage to the set in `dir`, returning the extra files
 /// to pass to the verifier.
+/// Files and creation options for one random damage case. With `structured`, the
+/// contents come from [`Rng::structured`], and a file may be a near-copy of another.
+fn damage_case(rng: &mut Rng, structured: bool) -> (Vec<(String, Vec<u8>)>, String, String) {
+    let count = 1 + rng.below(4) as usize;
+    let size = |rng: &mut Rng| match rng.below(8) {
+        0 => 1 + rng.below(10) as usize,
+        1 => 1024 * (1 + rng.below(40) as usize),
+        _ => 1 + rng.below(120_000) as usize,
+    };
+    if !structured {
+        // The original random cases: keep the order of draws, so that seeds keep
+        // naming the same cases.
+        let files = (0..count)
+            .map(|i| {
+                let n = size(rng);
+                (format!("f{i}.bin"), rng.bytes(n))
+            })
+            .collect();
+        let slice = (4 * (16 + rng.below(1500))).to_string();
+        let redundancy = rng.pick(&["5", "10", "30", "60"]).to_string();
+        return (files, slice, redundancy);
+    }
+    let slice = 4 * (16 + rng.below(1500)) as usize;
+    let mut files: Vec<(String, Vec<u8>)> = (0..count)
+        .map(|i| {
+            let n = size(rng);
+            (format!("f{i}.bin"), rng.structured(n, slice))
+        })
+        .collect();
+    if count > 1 && rng.below(3) == 0 {
+        let mut copy = files[0].1.clone();
+        for _ in 0..rng.below(3) {
+            if !copy.is_empty() {
+                let i = rng.below(copy.len() as u64) as usize;
+                copy[i] ^= 1 + rng.below(255) as u8;
+            }
+        }
+        files[count - 1].1 = copy;
+    }
+    let redundancy = rng.pick(&["5", "10", "30", "60"]).to_string();
+    (files, slice.to_string(), redundancy)
+}
+
 fn random_damage(rng: &mut Rng, dir: &Path, names: &[String]) -> Vec<String> {
     let mut extra = Vec::new();
     for _ in 0..=rng.below(2) {
@@ -678,34 +815,26 @@ fn random_damage(rng: &mut Rng, dir: &Path, names: &[String]) -> Vec<String> {
 #[test]
 #[ignore = "slow: runs par2cmdline many times; use --ignored"]
 fn differential_verify_random_damage() {
+    verify_cases(0xDA_3A6E, false);
+}
+
+#[test]
+#[ignore = "slow: runs par2cmdline many times; use --ignored"]
+fn differential_verify_structured_data() {
+    verify_cases(0x57_2C7D, true);
+}
+
+fn verify_cases(default_seed: u64, structured: bool) {
     if !par2_available() {
         eprintln!("skipped: par2cmdline not installed");
         return;
     }
-    let cases: u64 = std::env::var("OXIPAR_CROSSVAL_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
-    let seed: u64 = std::env::var("OXIPAR_CROSSVAL_SEED")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0xDA_3A6E);
+    let cases = env_number("OXIPAR_CROSSVAL_CASES").unwrap_or(100);
+    let seed = env_number("OXIPAR_CROSSVAL_SEED").unwrap_or(default_seed);
     let mut rng = Rng(seed | 1);
     let mut failures = Vec::new();
     for case in 0..cases {
-        let count = 1 + rng.below(4) as usize;
-        let files: Vec<(String, Vec<u8>)> = (0..count)
-            .map(|i| {
-                let size = match rng.below(8) {
-                    0 => 1 + rng.below(10) as usize,
-                    1 => 1024 * (1 + rng.below(40) as usize),
-                    _ => 1 + rng.below(120_000) as usize,
-                };
-                (format!("f{i}.bin"), rng.bytes(size))
-            })
-            .collect();
-        let slice = (4 * (16 + rng.below(1500))).to_string();
-        let redundancy = rng.pick(&["5", "10", "30", "60"]).to_string();
+        let (files, slice, redundancy) = damage_case(&mut rng, structured);
         let opts = ["-s", slice.as_str(), "-r", redundancy.as_str()];
         let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
         let mut damage_rng = Rng(rng.next() | 1);
@@ -725,6 +854,10 @@ fn differential_verify_random_damage() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+fn env_number(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
 /// Creates a set of `files` with oxipar, applies `damage`, then repairs a copy with
@@ -780,35 +913,27 @@ fn compare_repair(
 #[test]
 #[ignore = "slow: runs par2cmdline many times; use --ignored"]
 fn differential_repair_random_damage() {
+    repair_cases(0x5E_9A1D, false);
+}
+
+#[test]
+#[ignore = "slow: runs par2cmdline many times; use --ignored"]
+fn differential_repair_structured_data() {
+    repair_cases(0x57_8E9A, true);
+}
+
+fn repair_cases(default_seed: u64, structured: bool) {
     if !par2_available() {
         eprintln!("skipped: par2cmdline not installed");
         return;
     }
-    let cases: u64 = std::env::var("OXIPAR_CROSSVAL_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
-    let seed: u64 = std::env::var("OXIPAR_CROSSVAL_SEED")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0x5E_9A1D);
+    let cases = env_number("OXIPAR_CROSSVAL_CASES").unwrap_or(100);
+    let seed = env_number("OXIPAR_CROSSVAL_SEED").unwrap_or(default_seed);
     let mut rng = Rng(seed | 1);
     let mut failures = Vec::new();
     let mut tally = std::collections::BTreeMap::new();
     for case in 0..cases {
-        let count = 1 + rng.below(4) as usize;
-        let files: Vec<(String, Vec<u8>)> = (0..count)
-            .map(|i| {
-                let size = match rng.below(8) {
-                    0 => 1 + rng.below(10) as usize,
-                    1 => 1024 * (1 + rng.below(40) as usize),
-                    _ => 1 + rng.below(120_000) as usize,
-                };
-                (format!("f{i}.bin"), rng.bytes(size))
-            })
-            .collect();
-        let slice = (4 * (16 + rng.below(1500))).to_string();
-        let redundancy = rng.pick(&["5", "10", "30", "60"]).to_string();
+        let (files, slice, redundancy) = damage_case(&mut rng, structured);
         let opts = ["-s", slice.as_str(), "-r", redundancy.as_str()];
         let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
         let mut damage_rng = Rng(rng.next() | 1);

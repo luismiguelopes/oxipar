@@ -222,6 +222,31 @@ struct Target {
     first_slice: Option<usize>,
 }
 
+/// A set of CRCs as a bitmap of 2^20 bits (128 KiB), indexed by the low bits of the
+/// CRC. The rolling search checks it at every offset before the hash table: it
+/// rejects almost every window with one memory read.
+#[derive(Debug, Default)]
+struct CrcFilter(Vec<u64>);
+
+impl CrcFilter {
+    const BITS: u32 = 20;
+
+    fn new(crcs: impl IntoIterator<Item = u32>) -> Self {
+        let mut bits = vec![0u64; (1 << Self::BITS) / 64];
+        for crc in crcs {
+            let i = (crc & ((1 << Self::BITS) - 1)) as usize;
+            bits[i / 64] |= 1 << (i % 64);
+        }
+        Self(bits)
+    }
+
+    /// Whether `crc` may be in the set (false: it is not).
+    fn may_contain(&self, crc: u32) -> bool {
+        let i = (crc & ((1 << Self::BITS) - 1)) as usize;
+        self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+}
+
 /// Read-only tables shared by the scanning threads.
 #[derive(Debug)]
 struct Context {
@@ -230,6 +255,8 @@ struct Context {
     slices: Vec<SliceInfo>,
     /// CRC of full-size slices -> global slice indices.
     full: HashMap<u32, Vec<usize>>,
+    /// The keys of `full`.
+    full_filter: CrcFilter,
     /// (data length, CRC of the padded slice) -> global indices, for short slices.
     short: HashMap<(u64, u32), Vec<usize>>,
     /// The distinct data lengths of the short slices, ascending.
@@ -238,6 +265,11 @@ struct Context {
     is_short_length: Vec<bool>,
     /// First global slice of each file of the recovery set (None otherwise).
     first_slice: Vec<Option<usize>>,
+    /// CRC -> global indices of the full-size slices still missing after the first
+    /// pass, for the exhaustive second pass (empty during the first).
+    wanted: HashMap<u32, Vec<usize>>,
+    /// The keys of `wanted`.
+    wanted_filter: CrcFilter,
 }
 
 impl Context {
@@ -331,7 +363,26 @@ fn read_at(file: &mut File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
 
 /// Searches part of a file for slices of the set at any offset: every window that
 /// starts in `start..end`. Reads a little past `end` to complete the last windows.
-fn scan_range(path: &Path, ctx: &Context, start: u64, end: u64) -> io::Result<Vec<(usize, u64)>> {
+///
+/// The first pass (`exhaustive` false) looks for every slice and jumps one slice
+/// ahead after a match, so an intact file is read slice by slice. In data that
+/// repeats, those jumps can step over every place where some slice is. The second
+/// pass (`exhaustive` true) looks only for the slices still missing
+/// ([`Context::wanted`]), at every offset, without jumping.
+fn scan_range(
+    path: &Path,
+    ctx: &Context,
+    start: u64,
+    end: u64,
+    exhaustive: bool,
+) -> io::Result<Vec<(usize, u64)>> {
+    let (table, filter) = if exhaustive {
+        (&ctx.wanted, &ctx.wanted_filter)
+    } else {
+        (&ctx.full, &ctx.full_filter)
+    };
+    // Exhaustive pass: slices found in this range are not checked again.
+    let mut got: HashSet<usize> = HashSet::new();
     let l = ctx.slice_len;
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(start))?;
@@ -366,16 +417,22 @@ fn scan_range(path: &Path, ctx: &Context, start: u64, end: u64) -> io::Result<Ve
         let window = &buf[pos..pos + l];
         let reg = register.unwrap_or_else(|| ctx.roller.register(crc32fast::hash(window)));
         let mut matched = Vec::new();
-        if let Some(candidates) = ctx.full.get(&ctx.roller.crc(reg)) {
-            let digest = crate::hash::md5(window);
-            matched.extend(
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|&g| ctx.slices[g].sum.is_some_and(|s| s.md5 == digest)),
-            );
+        let crc = ctx.roller.crc(reg);
+        if let Some(candidates) = filter.may_contain(crc).then(|| table.get(&crc)).flatten() {
+            if candidates.iter().any(|g| !got.contains(g)) {
+                let digest = crate::hash::md5(window);
+                matched.extend(candidates.iter().copied().filter(|&g| {
+                    !got.contains(&g) && ctx.slices[g].sum.is_some_and(|s| s.md5 == digest)
+                }));
+            }
         }
-        if !matched.is_empty() {
+        if exhaustive {
+            let offset = buf_start + pos as u64;
+            for &g in &matched {
+                got.insert(g);
+                found.push((g, offset));
+            }
+        } else if !matched.is_empty() {
             let offset = buf_start + pos as u64;
             for &g in &matched {
                 found.push((g, offset));
@@ -396,8 +453,21 @@ fn scan_range(path: &Path, ctx: &Context, start: u64, end: u64) -> io::Result<Ve
             continue;
         }
         if pos + l < buf.len() {
-            register = Some(ctx.roller.roll(reg, buf[pos], buf[pos + l]));
+            // Roll on in a tight loop while the filter rules out every window, up
+            // to the end of the range, of the buffer, or (before the end of the
+            // file) the point where the outer loop reads more.
+            let end_pos = usize::try_from(end - buf_start).unwrap_or(usize::MAX);
+            let mut r = ctx.roller.roll(reg, buf[pos], buf[pos + l]);
             pos += 1;
+            while pos < end_pos
+                && pos + l < buf.len()
+                && (eof || buf.len() - pos >= wanted)
+                && !filter.may_contain(ctx.roller.crc(r))
+            {
+                r = ctx.roller.roll(r, buf[pos], buf[pos + l]);
+                pos += 1;
+            }
+            register = Some(r);
         } else if eof {
             break;
         } else {
@@ -625,6 +695,9 @@ enum Work {
         end: u64,
         last: bool,
     },
+    /// The exhaustive search for the slices still missing, for windows starting
+    /// in `start..end` (see [`scan_range`]).
+    Rescan { input: usize, start: u64, end: u64 },
 }
 
 /// The result of one [`Work`].
@@ -644,13 +717,72 @@ fn run_work(work: Work, inputs: &[Input], ctx: &Context) -> io::Result<Done> {
             last,
         } => {
             let i = &inputs[input];
-            let mut found = scan_range(&i.path, ctx, start, end)?;
+            let mut found = scan_range(&i.path, ctx, start, end, false)?;
             if last {
                 found.extend(scan_ends(&i.path, ctx, i.length, i.own)?);
             }
             Ok(Done::Found(found))
         }
+        Work::Rescan { input, start, end } => {
+            scan_range(&inputs[input].path, ctx, start, end, true).map(Done::Found)
+        }
     }
+}
+
+/// Adds the results of `work` to what is known of each input: slices found, MD5,
+/// first error.
+fn gather(
+    work: &[Work],
+    results: Vec<Option<io::Result<Done>>>,
+    found: &mut [Vec<(usize, u64)>],
+    md5s: &mut [Option<Md5Hash>],
+    errors: &mut [Option<String>],
+) {
+    for (w, result) in work.iter().zip(results) {
+        let input = match *w {
+            Work::Md5 { input } | Work::Scan { input, .. } | Work::Rescan { input, .. } => input,
+        };
+        match result {
+            Some(Ok(Done::Md5(md5))) => md5s[input] = Some(md5),
+            Some(Ok(Done::Found(f))) => found[input].extend(f),
+            Some(Err(e)) => {
+                errors[input].get_or_insert(e.to_string());
+            }
+            None => {
+                errors[input].get_or_insert("internal error: work not done".to_owned());
+            }
+        }
+    }
+}
+
+/// Runs `work` on `threads` threads; the results are in the order of `work`.
+fn run_all(
+    work: &[Work],
+    inputs: &[Input],
+    ctx: &Context,
+    threads: usize,
+) -> Vec<Option<io::Result<Done>>> {
+    let results: Vec<Mutex<Option<io::Result<Done>>>> =
+        (0..work.len()).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..threads.clamp(1, work.len().max(1)) {
+            scope.spawn(|| {
+                loop {
+                    let job = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&w) = work.get(job) else { break };
+                    let done = run_work(w, inputs, ctx);
+                    if let Ok(mut slot) = results[job].lock() {
+                        *slot = Some(done);
+                    }
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().ok().flatten())
+        .collect()
 }
 
 /// Segments of a file scanned by one thread: a multiple of the slice size, so an
@@ -755,15 +887,18 @@ fn verify_with_segments(
     for &n in &short_lengths {
         is_short_length[n as usize] = true;
     }
-    let ctx = Context {
+    let mut ctx = Context {
         slice_len,
         roller: RollingCrc::new(slice_size),
         slices,
+        full_filter: CrcFilter::new(full.keys().copied()),
         full,
         short,
         short_lengths,
         is_short_length,
         first_slice,
+        wanted: HashMap::new(),
+        wanted_filter: CrcFilter::default(),
     };
     // Files whose slices can all be checked one by one. The others are compared by
     // whole-file MD5.
@@ -859,45 +994,14 @@ fn verify_with_segments(
     let threads = options
         .threads
         .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from))
-        .clamp(1, work.len().max(1))
         .min((MEMORY_BUDGET / per_thread).max(1) as usize);
-    let results: Vec<Mutex<Option<io::Result<Done>>>> =
-        (0..work.len()).map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let job = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&w) = work.get(job) else { break };
-                    let done = run_work(w, &inputs, &ctx);
-                    if let Ok(mut slot) = results[job].lock() {
-                        *slot = Some(done);
-                    }
-                }
-            });
-        }
-    });
 
     // Gather per input: slices found (in file order), MD5, first error.
     let mut found: Vec<Vec<(usize, u64)>> = vec![Vec::new(); inputs.len()];
     let mut md5s: Vec<Option<Md5Hash>> = vec![None; inputs.len()];
     let mut errors: Vec<Option<String>> = vec![None; inputs.len()];
-    for (w, result) in work.iter().zip(results) {
-        let input = match *w {
-            Work::Md5 { input } | Work::Scan { input, .. } => input,
-        };
-        match result.into_inner().ok().flatten() {
-            Some(Ok(Done::Md5(md5))) => md5s[input] = Some(md5),
-            Some(Ok(Done::Found(f))) => found[input].extend(f),
-            Some(Err(e)) => {
-                errors[input].get_or_insert(e.to_string());
-            }
-            None => {
-                errors[input].get_or_insert("internal error: work not done".to_owned());
-            }
-        }
-    }
+    let results = run_all(&work, &inputs, &ctx, threads);
+    gather(&work, results, &mut found, &mut md5s, &mut errors);
 
     // Slices of a file of the set not found anywhere in it: also try them in place.
     for (i, input) in inputs.iter().enumerate() {
@@ -917,6 +1021,49 @@ fn verify_with_segments(
             Ok(more) => found[i].extend(more),
             Err(e) => errors[i] = Some(e.to_string()),
         }
+    }
+
+    // Second pass, when full-size slices are still missing: search the inputs that
+    // are not intact again, at every offset, for those slices only.
+    let seen: HashSet<usize> = found.iter().flatten().map(|&(g, _)| g).collect();
+    for (g, s) in ctx.slices.iter().enumerate() {
+        if let Some(sum) = s
+            .sum
+            .filter(|_| s.data_len == slice_size && !seen.contains(&g))
+        {
+            ctx.wanted.entry(sum.crc32).or_default().push(g);
+        }
+    }
+    ctx.wanted_filter = CrcFilter::new(ctx.wanted.keys().copied());
+    if !ctx.wanted.is_empty() {
+        let mut rescan = Vec::new();
+        for (input, i) in inputs.iter().enumerate() {
+            let skipped = errors[input].is_some()
+                || i.length < slice_size
+                || (options.whole_extras_only && i.own.is_none());
+            // A file of the set whose slices are all in place has nothing else.
+            let intact = i.own.is_some_and(|t| {
+                targets[t].first_slice.is_some_and(|first| {
+                    if !by_slices[t] || i.length != targets[t].report.length {
+                        return false;
+                    }
+                    let here: HashSet<(usize, u64)> = found[input].iter().copied().collect();
+                    (0..targets[t].report.slice_count)
+                        .all(|k| here.contains(&(first + k as usize, k * slice_size)))
+                })
+            });
+            if skipped || intact {
+                continue;
+            }
+            let mut start = 0;
+            while start < i.length {
+                let end = start.saturating_add(segment).min(i.length);
+                rescan.push(Work::Rescan { input, start, end });
+                start = end;
+            }
+        }
+        let results = run_all(&rescan, &inputs, &ctx, threads);
+        gather(&rescan, results, &mut found, &mut md5s, &mut errors);
     }
 
     let found_sets: Vec<HashSet<(usize, u64)>> =
@@ -1115,10 +1262,13 @@ mod tests {
                 sum: Some(sum),
             }],
             full: HashMap::new(),
+            full_filter: CrcFilter::default(),
             short: HashMap::from([((data.len() as u64, sum.crc32), vec![0])]),
             short_lengths: vec![data.len() as u64],
             is_short_length: (0..64).map(|n| n == data.len()).collect(),
             first_slice: vec![Some(0)],
+            wanted: HashMap::new(),
+            wanted_filter: CrcFilter::default(),
         };
         assert!(ctx.padded_matches(data, &sum));
         assert_eq!(ctx.short_matches(data), vec![0]);

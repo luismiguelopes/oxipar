@@ -336,3 +336,45 @@ fn periodic_data_after_damage() {
     }
     assert_eq!(report.outcome(), Outcome::RepairPossible);
 }
+
+/// A short block repeated through the file, with a few bytes deleted: every slice
+/// is still somewhere in the file, at many offsets, but the jumps of the first
+/// pass can step over all of them. The second pass must find every one.
+#[test]
+fn repeated_block_with_deletion() {
+    let tmp = TempDir::new("repeated");
+    let block = bytes(7, 195);
+    let original: Vec<u8> = block.iter().copied().cycle().take(30_588).collect();
+    let path = tmp.path().join("r.bin");
+    std::fs::write(&path, &original).unwrap();
+    let slice = 5732;
+    let options = CreateOptions {
+        slicing: Slicing::Size(slice),
+        redundancy: Redundancy::Count(1),
+        ..CreateOptions::default()
+    };
+    create_set(&tmp.path().join("set.par2"), &[path], &options).unwrap();
+    edit(tmp.path(), "r.bin", |d| {
+        d.drain(15_000..15_012);
+    });
+
+    let loaded = load_with_volumes(tmp.path().join("set.par2")).unwrap();
+    let set = loaded.primary_set().unwrap();
+    let options = VerifyOptions {
+        base_dir: tmp.path().to_path_buf(),
+        threads: Some(2),
+        ..VerifyOptions::default()
+    };
+    let report = verify_set(set, &options).unwrap();
+    let data = std::fs::read(tmp.path().join("r.bin")).unwrap();
+    for (g, loc) in report.slices.iter().enumerate() {
+        let start = g * slice as usize;
+        let expected = &original[start..(start + slice as usize).min(original.len())];
+        let loc = loc
+            .as_ref()
+            .unwrap_or_else(|| panic!("slice {g} not found"));
+        let at = loc.offset as usize;
+        assert_eq!(&data[at..at + expected.len()], expected, "slice {g}");
+    }
+    assert_eq!(report.missing_slices(), 0);
+}

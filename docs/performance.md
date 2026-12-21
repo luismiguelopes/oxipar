@@ -102,6 +102,13 @@ Before Phase 5b (per-slice buffers, SSE2 only, 8 threads), 512 MiB at 10% took
 - **Short last slices** at the end of a file are found by rolling a window over the
   tail followed by zeros, which gives the CRC of every zero-padded suffix in one
   pass.
+- **Second pass.** After a match, the search jumps one slice ahead. In data that
+  repeats, those jumps can step over every place where a slice is, so when slices
+  are still missing, the files that are not intact (and the extra files) are
+  searched again at every offset, for the missing slices only. A file that is not
+  intact is therefore read twice. A bitmap of the wanted CRCs (128 KiB) rejects
+  almost every window before the hash table: 512 MiB with 20 MiB overwritten takes
+  0.75 s instead of 0.55 s without the second pass (3 s before the bitmap).
 - **Loading.** The packet scanner reads each PAR2 file in 1 MiB windows. Reading
   each packet with its own seek was slow for sets of many files: 7 s to load the
   2000-file set below, now 0.2 s.
