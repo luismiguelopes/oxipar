@@ -34,6 +34,7 @@
 
 pub mod body;
 pub mod cpus;
+mod crc;
 pub mod create;
 pub mod encoder;
 mod error;
@@ -46,6 +47,7 @@ pub mod scanner;
 mod set;
 #[cfg(feature = "simd")]
 pub mod simd;
+pub mod verify;
 mod volume;
 
 pub use body::{
@@ -65,5 +67,9 @@ pub use scanner::{PacketDefect, PacketScanner, RecoverySliceRef, ScanEvent};
 pub use set::{
     FileEntry, IssueKind, LoadResult, PacketIssue, RecoverySet, RecoverySliceLocation, SetLoader,
     SourceId, SourceInfo, UnknownPacket, load_files, load_with_volumes,
+};
+pub use verify::{
+    ExtraReport, FileReport, FileStatus, Outcome, SliceLocation, VerifyError, VerifyOptions,
+    VerifyReport, verify_set,
 };
 pub use volume::{discover_volumes, split_par2_name};

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
@@ -310,7 +310,8 @@ impl SetLoader {
         let path = path.as_ref();
         let name = path.display().to_string();
         let file = File::open(path).map_err(|e| Error::io(&name, e))?;
-        self.add_reader(name, BufReader::new(file))
+        // The scanner reads in large chunks of its own: no BufReader needed.
+        self.add_reader(name, file)
     }
 
     fn absorb(&mut self, source: SourceId, event: ScanEvent) {

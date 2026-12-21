@@ -93,29 +93,32 @@ pub fn default_creator() -> String {
 /// Checks a PAR2 file name: relative, `/`-separated, without `.`, `..` or empty
 /// components, and without NUL bytes.
 pub fn validate_name(name: &str) -> Result<(), CreateError> {
-    let bad = |reason| {
-        Err(CreateError::InvalidName {
-            name: name.to_owned(),
-            reason,
-        })
-    };
+    check_name(name).map_err(|reason| CreateError::InvalidName {
+        name: name.to_owned(),
+        reason,
+    })
+}
+
+/// The rules behind [`validate_name`], shared with verification and repair: a stored
+/// name must be a relative path that cannot leave the base directory.
+pub(crate) fn check_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() {
-        return bad("empty name");
+        return Err("empty name");
     }
     if name.contains('\0') {
-        return bad("contains a NUL byte");
+        return Err("contains a NUL byte");
     }
     if name.starts_with('/') {
-        return bad("absolute path");
+        return Err("absolute path");
     }
     if name.contains('\\') {
-        return bad("contains a backslash; use '/' as the separator");
+        return Err("contains a backslash; use '/' as the separator");
     }
     if name
         .split('/')
         .any(|c| c.is_empty() || c == "." || c == "..")
     {
-        return bad("empty, '.' or '..' path component");
+        return Err("empty, '.' or '..' path component");
     }
     Ok(())
 }

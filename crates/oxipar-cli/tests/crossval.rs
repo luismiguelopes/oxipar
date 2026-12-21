@@ -2,9 +2,12 @@
 //! on the PATH.
 //!
 //! - Damage scenarios: par2cmdline must verify and repair sets created by oxipar.
-//! - Differential test (ignored by default, it is slow): random files and options;
-//!   oxipar's output must be byte-identical to par2cmdline's, except for the
-//!   Creator packet. Run it with:
+//! - Verification: `oxipar verify` must reach the same verdict (exit code) and count
+//!   the same available data slices as `par2 verify`.
+//! - Differential tests (ignored by default, they are slow): random files and
+//!   options, where oxipar's output must be byte-identical to par2cmdline's except
+//!   for the Creator packet; and random damage, where both must verify alike. Run
+//!   them with:
 //!
 //!   ```sh
 //!   OXIPAR_CROSSVAL_CASES=500 cargo test -p oxipar-cli --test crossval -- --ignored
@@ -356,6 +359,289 @@ fn differential_random_sets() {
             if !same {
                 failures.push(format!("{label}: {name} differs"));
             }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} cases failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+/// Exit code and number of available data slices reported by a verification.
+/// The count is `None` when every file is correct (neither tool prints it then).
+fn verdict(program: &str, dir: &Path, extra: &[String]) -> (Option<i32>, Option<u64>) {
+    let mut args = vec!["verify", "set.par2"];
+    args.extend(extra.iter().map(String::as_str));
+    let out = run(program, dir, &args);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let count = stdout.lines().find_map(|line| {
+        let rest = line
+            .trim()
+            .strip_prefix("You have ")
+            .or_else(|| line.trim().strip_prefix("Data slices available: "))?;
+        rest.split(' ').next()?.parse().ok()
+    });
+    (out.status.code(), count)
+}
+
+/// Whether two verdicts agree. oxipar may find *more* slices than par2cmdline: it
+/// also looks for a file's short last slice at its original offset, which
+/// par2cmdline misses when, for example, a file smaller than one slice has grown.
+/// Every slice found is confirmed by MD5, so more is never wrong; it can only turn
+/// "repair not possible" (2) into "repair possible" (1).
+fn agree(theirs: (Option<i32>, Option<u64>), ours: (Option<i32>, Option<u64>)) -> bool {
+    match (theirs, ours) {
+        (t, o) if t == o => true,
+        ((Some(tc), Some(tn)), (Some(oc), Some(on))) => {
+            on > tn && (oc == tc || (tc == 2 && oc == 1))
+        }
+        _ => false,
+    }
+}
+
+/// Creates a set of `files` with oxipar, applies `damage` (which returns the extra
+/// files to pass), and checks that oxipar and par2cmdline verify alike.
+fn compare_verify(
+    tag: &str,
+    files: &[(String, Vec<u8>)],
+    create_opts: &[&str],
+    damage: impl FnOnce(&Path) -> Vec<String>,
+) -> Result<(), String> {
+    let tmp = TempDir::new(tag);
+    write_files(tmp.path(), files);
+    let mut args = vec!["create"];
+    args.extend(create_opts);
+    args.extend(["set.par2", "--"]);
+    args.extend(files.iter().map(|(n, _)| n.as_str()));
+    let out = run(BIN, tmp.path(), &args);
+    if !out.status.success() {
+        return Err(format!("{tag}: create failed: {}", text(&out)));
+    }
+    let extra = damage(tmp.path());
+    let theirs = verdict("par2", tmp.path(), &extra);
+    let ours = verdict(BIN, tmp.path(), &extra);
+    if agree(theirs, ours) {
+        return Ok(());
+    }
+    // Keep the failing case for inspection when asked to.
+    if let Ok(keep) = std::env::var("OXIPAR_CROSSVAL_KEEP") {
+        let dest = Path::new(&keep).join(tmp.path().file_name().unwrap_or_default());
+        let _ = Command::new("cp")
+            .arg("-R")
+            .arg(tmp.path())
+            .arg(&dest)
+            .status();
+    }
+    Err(format!(
+        "{tag}: par2 {theirs:?}, oxipar {ours:?} (extra {extra:?})"
+    ))
+}
+
+fn check_verify(tag: &str, damage: impl FnOnce(&Path) -> Vec<String>) {
+    if !par2_available() {
+        eprintln!("skipped: par2cmdline not installed");
+        return;
+    }
+    let opts = ["-s", "4096", "-r", "10", "-n", "3"];
+    if let Err(e) = compare_verify(tag, &scenario_files(), &opts, damage) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn verify_intact_set() {
+    check_verify("v-intact", |_| Vec::new());
+}
+
+#[test]
+fn verify_deleted_and_truncated_files() {
+    check_verify("v-deleted", |d| {
+        std::fs::remove_file(d.join("tiny")).unwrap();
+        Vec::new()
+    });
+    check_verify("v-truncated", |d| {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(d.join("big.bin"))
+            .unwrap();
+        f.set_len(100_001).unwrap();
+        Vec::new()
+    });
+    check_verify("v-beyond", |d| {
+        std::fs::remove_file(d.join("big.bin")).unwrap();
+        Vec::new()
+    });
+}
+
+#[test]
+fn verify_shifted_and_extended_files() {
+    check_verify("v-inserted", |d| {
+        let path = d.join("big.bin");
+        let mut data = std::fs::read(&path).unwrap();
+        data.splice(10_000..10_000, *b"inserted");
+        std::fs::write(path, data).unwrap();
+        Vec::new()
+    });
+    check_verify("v-removed", |d| {
+        let path = d.join("docs/notas-ação.txt");
+        let mut data = std::fs::read(&path).unwrap();
+        data.drain(5..17);
+        std::fs::write(path, data).unwrap();
+        Vec::new()
+    });
+    check_verify("v-appended", |d| {
+        let path = d.join("medium.dat");
+        let mut data = std::fs::read(&path).unwrap();
+        data.extend_from_slice(b"tail");
+        std::fs::write(path, data).unwrap();
+        Vec::new()
+    });
+}
+
+#[test]
+fn verify_corruption_renames_and_damaged_volumes() {
+    check_verify("v-corrupt", |d| {
+        corrupt(&d.join("big.bin"), &[0, 77_777, 149_999]);
+        corrupt(&d.join("exact"), &[4096]);
+        Vec::new()
+    });
+    check_verify("v-renamed", |d| {
+        std::fs::rename(d.join("medium.dat"), d.join("other.dat")).unwrap();
+        vec!["other.dat".into()]
+    });
+    check_verify("v-swapped", |d| {
+        std::fs::copy(d.join("tiny"), d.join("exact")).unwrap();
+        Vec::new()
+    });
+    check_verify("v-volume", |d| {
+        let vol = par2_files(d)
+            .into_iter()
+            .find(|n| n.contains(".vol"))
+            .unwrap();
+        let len = std::fs::metadata(d.join(&vol)).unwrap().len() as usize;
+        corrupt(&d.join(vol), &[len / 2]);
+        corrupt(&d.join("big.bin"), &[1]);
+        Vec::new()
+    });
+}
+
+/// Applies one random kind of damage to the set in `dir`, returning the extra files
+/// to pass to the verifier.
+fn random_damage(rng: &mut Rng, dir: &Path, names: &[String]) -> Vec<String> {
+    let mut extra = Vec::new();
+    for _ in 0..=rng.below(2) {
+        let name = rng.pick(names).clone();
+        let path = dir.join(&name);
+        let Ok(mut data) = std::fs::read(&path) else {
+            continue;
+        };
+        let at = |rng: &mut Rng, len: usize| rng.below(len as u64 + 1) as usize;
+        match rng.below(9) {
+            0 => {
+                std::fs::remove_file(&path).unwrap();
+                continue;
+            }
+            1 => data.truncate(at(rng, data.len())),
+            2 => {
+                let n = 1 + rng.below(5000) as usize;
+                let more = rng.bytes(n);
+                data.extend(more);
+            }
+            3 => {
+                for _ in 0..=rng.below(4) {
+                    if !data.is_empty() {
+                        let i = rng.below(data.len() as u64) as usize;
+                        data[i] ^= 1 + rng.below(255) as u8;
+                    }
+                }
+            }
+            4 => {
+                let i = at(rng, data.len());
+                let n = 1 + rng.below(100) as usize;
+                let more = rng.bytes(n);
+                data.splice(i..i, more);
+            }
+            5 => {
+                let i = at(rng, data.len());
+                let j = (i + 1 + rng.below(100) as usize).min(data.len());
+                data.drain(i..j);
+            }
+            6 => {
+                let renamed = format!("renamed-{}", extra.len());
+                std::fs::rename(&path, dir.join(&renamed)).unwrap();
+                extra.push(renamed);
+                continue;
+            }
+            7 => {
+                let vols: Vec<String> = par2_files(dir)
+                    .into_iter()
+                    .filter(|n| n.contains(".vol"))
+                    .collect();
+                if !vols.is_empty() {
+                    let _ = std::fs::remove_file(dir.join(rng.pick(&vols)));
+                }
+                continue;
+            }
+            _ => {
+                let other = rng.pick(names).clone();
+                if let Ok(content) = std::fs::read(dir.join(&other)) {
+                    data = content;
+                }
+            }
+        }
+        std::fs::write(&path, data).unwrap();
+    }
+    extra
+}
+
+#[test]
+#[ignore = "slow: runs par2cmdline many times; use --ignored"]
+fn differential_verify_random_damage() {
+    if !par2_available() {
+        eprintln!("skipped: par2cmdline not installed");
+        return;
+    }
+    let cases: u64 = std::env::var("OXIPAR_CROSSVAL_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let seed: u64 = std::env::var("OXIPAR_CROSSVAL_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0xDA_3A6E);
+    let mut rng = Rng(seed | 1);
+    let mut failures = Vec::new();
+    for case in 0..cases {
+        let count = 1 + rng.below(4) as usize;
+        let files: Vec<(String, Vec<u8>)> = (0..count)
+            .map(|i| {
+                let size = match rng.below(8) {
+                    0 => 1 + rng.below(10) as usize,
+                    1 => 1024 * (1 + rng.below(40) as usize),
+                    _ => 1 + rng.below(120_000) as usize,
+                };
+                (format!("f{i}.bin"), rng.bytes(size))
+            })
+            .collect();
+        let slice = (4 * (16 + rng.below(1500))).to_string();
+        let redundancy = rng.pick(&["5", "10", "30", "60"]).to_string();
+        let opts = ["-s", slice.as_str(), "-r", redundancy.as_str()];
+        let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+        let mut damage_rng = Rng(rng.next() | 1);
+        let tag = format!(
+            "case {case}: {:?} -s{slice} -r{redundancy}",
+            files.iter().map(|(n, d)| (n, d.len())).collect::<Vec<_>>()
+        );
+        if let Err(e) = compare_verify("diff-verify", &files, &opts, |d| {
+            random_damage(&mut damage_rng, d, &names)
+        }) {
+            failures.push(format!("{tag}: {e}"));
         }
     }
     assert!(

@@ -92,7 +92,7 @@ fn create_refuses_to_overwrite() {
             .success()
     );
     let out = oxipar(tmp.path(), &["create", "a.par2", "small.txt"]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
 }
 
@@ -195,4 +195,64 @@ fn par2cmdline_repairs_damage_using_our_recovery_files() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn verify_exit_codes_follow_par2cmdline() {
+    let tmp = TempDir::with_basic_inputs("verify");
+    let dir = tmp.path();
+    let create = oxipar(
+        dir,
+        &[
+            "create",
+            "-s",
+            "1024",
+            "-c",
+            "2",
+            "set.par2",
+            "random.bin",
+            "small.txt",
+            "sub/notes.txt",
+        ],
+    );
+    assert!(create.status.success(), "{create:?}");
+
+    let ok = oxipar(dir, &["verify", "set.par2"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+    assert!(stdout(&ok).contains("All files are correct"));
+
+    // One damaged slice: repairable.
+    let path = dir.join("random.bin");
+    let mut data = std::fs::read(&path).unwrap();
+    data[100] ^= 0xFF;
+    std::fs::write(&path, &data).unwrap();
+    let one = oxipar(dir, &["verify", "set.par2"]);
+    assert_eq!(one.status.code(), Some(1), "{}", stdout(&one));
+    assert!(stdout(&one).contains("Repair is possible"));
+
+    // The whole file renamed and given as an extra file: still repairable.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(dir.join("copy.bin"), {
+        data[100] ^= 0xFF;
+        &data
+    })
+    .unwrap();
+    let renamed = oxipar(dir, &["verify", "set.par2", "copy.bin"]);
+    assert_eq!(renamed.status.code(), Some(1), "{}", stdout(&renamed));
+    assert!(stdout(&renamed).contains("is a copy of \"random.bin\""));
+
+    // Missing and not given: more slices lost than recovery slices.
+    let lost = oxipar(dir, &["verify", "-q", "set.par2"]);
+    assert_eq!(lost.status.code(), Some(2), "{}", stdout(&lost));
+    assert!(stdout(&lost).contains("Repair is not possible"));
+
+    // No such file, and no PAR2 data at all.
+    let none = oxipar(dir, &["verify", "nothere.par2"]);
+    assert_eq!(none.status.code(), Some(3));
+    let not_par2 = oxipar(dir, &["verify", "small.txt"]);
+    assert_eq!(not_par2.status.code(), Some(4));
+
+    // Bad arguments.
+    let bad = oxipar(dir, &["verify"]);
+    assert_eq!(bad.status.code(), Some(3));
 }

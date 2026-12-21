@@ -83,6 +83,39 @@ and ParPar, sometimes ahead. Repeated runs vary by about 10-20% on this laptop.
 Before Phase 5b (per-slice buffers, SSE2 only, 8 threads), 512 MiB at 10% took
 3.95 s.
 
+## Verification (Phase 6)
+
+`oxipar verify` searches every file for slices of the set at any byte offset
+(rolling CRC-32, confirmed by MD5; see `crates/oxipar-core/src/verify.rs`).
+
+- **No whole-file MD5 in the common case.** A file is complete when it has the right
+  size and every slice is found in place; that check is parallel, while an MD5 of
+  the whole file is sequential (about 450 MB/s here). Whole-file MD5 is computed only
+  for files without slice checksums.
+- **Segments.** Files are cut into segments of about 32 MiB (a multiple of the slice
+  size), and the threads take segments and small files from one queue, so a single
+  large file uses every core.
+- **Logical CPUs.** Slice MD5s are chains of dependent instructions, so a second
+  hardware thread per core helps (4 to 8 threads: 0.49 s to 0.35 s for 512 MiB).
+  Verification therefore defaults to all logical CPUs; the encoder uses physical
+  cores.
+- **Short last slices** at the end of a file are found by rolling a window over the
+  tail followed by zeros, which gives the CRC of every zero-padded suffix in one
+  pass.
+- **Loading.** The packet scanner reads each PAR2 file in 1 MiB windows. Reading
+  each packet with its own seek was slow for sets of many files: 7 s to load the
+  2000-file set below, now 0.2 s.
+
+Best of 3, same machine and tools as above. "Shifted" inserts one byte at the start
+of the file, so every slice has moved and the whole file must be searched.
+
+| Set                                   | oxipar | par2cmdline | par2cmdline-turbo |
+|---------------------------------------|-------:|------------:|------------------:|
+| 512 MiB, one file, intact             | 0.37 s |      0.30 s |            0.87 s |
+| 512 MiB, one file, shifted            | 0.34 s |      1.10 s |            1.40 s |
+| 2000 files (113 MB), intact           | 0.48 s |      0.83 s |            0.41 s |
+| 2000 files, one missing, one extended | 0.48 s |      0.83 s |            0.41 s |
+
 ## Known limits and next steps
 
 - **Memory:** all `R` recovery slices are held in memory (`R x slice size`, e.g.
@@ -95,3 +128,7 @@ Before Phase 5b (per-slice buffers, SSE2 only, 8 threads), 512 MiB at 10% took
   but this machine cannot test them.
 - **Whole-file MD5** is sequential per file. With many files, files could be
   hashed in parallel.
+- **Loading the set** is sequential: with many recovery volumes, each could be
+  scanned by its own thread (about 0.2 s of the 0.48 s for the 2000-file set).
+- **Verification memory:** each thread holds about two slices plus 8 MiB, and the
+  thread count is capped so all of them stay under 1 GiB.

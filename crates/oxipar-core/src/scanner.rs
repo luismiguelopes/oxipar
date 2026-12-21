@@ -136,7 +136,11 @@ pub struct PacketScanner<R> {
     /// A rejected candidate found while searching, to report after the skip run.
     pending: Option<ScanEvent>,
     done: bool,
-    buf: Vec<u8>,
+    /// Bytes of the stream held in memory, starting at offset `window_start`. Reads
+    /// go through it, so a stream of many small packets is read once, in large
+    /// sequential chunks.
+    window: Vec<u8>,
+    window_start: u64,
 }
 
 impl<R: Read + Seek> PacketScanner<R> {
@@ -150,7 +154,8 @@ impl<R: Read + Seek> PacketScanner<R> {
             skipped_from: None,
             pending: None,
             done: false,
-            buf: Vec::new(),
+            window: Vec::new(),
+            window_start: 0,
         })
     }
 
@@ -164,37 +169,73 @@ impl<R: Read + Seek> PacketScanner<R> {
         self.reader
     }
 
+    /// The stream bytes `offset..offset + len`, cut short at the end of the stream.
+    /// Reads at least [`CHUNK`] bytes when the window does not already hold them.
+    fn view(&mut self, offset: u64, len: usize) -> io::Result<&[u8]> {
+        let end = offset.saturating_add(len as u64).min(self.stream_len);
+        let offset = offset.min(end);
+        let held_end = self.window_start + self.window.len() as u64;
+        if offset < self.window_start || end > held_end {
+            let want = (self.stream_len - offset).min(len.max(CHUNK) as u64) as usize;
+            self.window.resize(want, 0);
+            self.reader.seek(SeekFrom::Start(offset))?;
+            self.reader.read_exact(&mut self.window)?;
+            self.window_start = offset;
+        }
+        let from = (offset - self.window_start) as usize;
+        let to = (end - self.window_start) as usize;
+        Ok(&self.window[from..to])
+    }
+
     /// Finds the next magic at or after `self.pos`. Returns its offset, or `None` if
     /// the rest of the stream holds no magic.
     fn find_magic(&mut self) -> io::Result<Option<u64>> {
+        let magic_len = MAGIC.len() as u64;
         let mut start = self.pos;
-        while start + MAGIC.len() as u64 <= self.stream_len {
-            let want = (self.stream_len - start).min(CHUNK as u64) as usize;
-            self.buf.resize(want, 0);
-            self.reader.seek(SeekFrom::Start(start))?;
-            self.reader.read_exact(&mut self.buf)?;
-            if let Some(i) = self.buf.windows(MAGIC.len()).position(|w| w == MAGIC) {
+        while start + magic_len <= self.stream_len {
+            // Search what the window already holds; read more only past its end.
+            let held_end = self.window_start + self.window.len() as u64;
+            let len = if start >= self.window_start && start + magic_len <= held_end {
+                (held_end - start) as usize
+            } else {
+                CHUNK
+            };
+            let chunk = self.view(start, len)?;
+            if let Some(i) = chunk.windows(MAGIC.len()).position(|w| w == MAGIC) {
                 return Ok(Some(start + i as u64));
             }
-            if want < CHUNK {
+            let got = chunk.len() as u64;
+            if start + got >= self.stream_len {
                 break; // reached the end of the stream
             }
-            // Overlap by len-1 bytes so a magic that spans two chunks is found.
-            start += (want - (MAGIC.len() - 1)) as u64;
+            // Overlap by len-1 bytes so a magic that spans two reads is found.
+            start += got - (magic_len - 1);
         }
         Ok(None)
     }
 
-    /// Hashes `len` bytes starting at the current reader position into `ctx`.
-    fn hash_stream(&mut self, ctx: &mut Md5, mut len: u64) -> io::Result<()> {
-        self.buf.resize(CHUNK, 0);
+    /// Hashes the `len` bytes at `offset` into `ctx`.
+    fn hash_stream(&mut self, ctx: &mut Md5, mut offset: u64, mut len: u64) -> io::Result<()> {
         while len > 0 {
             let n = len.min(CHUNK as u64) as usize;
-            self.reader.read_exact(&mut self.buf[..n])?;
-            ctx.update(&self.buf[..n]);
+            let data = self.view(offset, n)?;
+            if data.len() < n {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            ctx.update(data);
+            offset += n as u64;
             len -= n as u64;
         }
         Ok(())
+    }
+
+    /// Copies the `len` bytes at `offset`; fails if the stream ends first.
+    fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let data = self.view(offset, len)?;
+        if data.len() < len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(data.to_vec())
     }
 
     /// Examines the packet candidate at `offset`, where the magic was found.
@@ -217,8 +258,7 @@ impl<R: Read + Seek> PacketScanner<R> {
             ));
         }
         let mut raw = [0u8; HEADER_LEN];
-        self.reader.seek(SeekFrom::Start(offset))?;
-        self.reader.read_exact(&mut raw)?;
+        raw.copy_from_slice(&self.read_at(offset, HEADER_LEN)?);
         let header = match PacketHeader::parse(&raw) {
             Ok(h) => h,
             Err(e) => return Ok(reject(None, PacketDefect::BadHeader(e))),
@@ -235,6 +275,7 @@ impl<R: Read + Seek> PacketScanner<R> {
         }
 
         let body_len = header.body_len();
+        let body_start = offset + HEADER_LEN as u64;
         let mut ctx = Md5::new();
         ctx.update(&raw[HASHED_FROM..]);
 
@@ -251,20 +292,18 @@ impl<R: Read + Seek> PacketScanner<R> {
             if body_len > MAX_IN_MEMORY_BODY {
                 return Ok(reject(claimed_type, PacketDefect::TooLarge(body_len)));
             }
-            let mut body = vec![0u8; body_len as usize];
-            self.reader.read_exact(&mut body)?;
+            let body = self.read_at(body_start, body_len as usize)?;
             ctx.update(&body);
             body
         } else if header.packet_type == PacketType::RecvSlic {
             // Keep only the exponent prefix, stream the slice data through the hash.
             let prefix_len = body_len.min(RECV_SLIC_PREFIX_LEN);
-            let mut prefix = vec![0u8; prefix_len as usize];
-            self.reader.read_exact(&mut prefix)?;
+            let prefix = self.read_at(body_start, prefix_len as usize)?;
             ctx.update(&prefix);
-            self.hash_stream(&mut ctx, body_len - prefix_len)?;
+            self.hash_stream(&mut ctx, body_start + prefix_len, body_len - prefix_len)?;
             prefix
         } else {
-            self.hash_stream(&mut ctx, body_len)?;
+            self.hash_stream(&mut ctx, body_start, body_len)?;
             Vec::new()
         };
 

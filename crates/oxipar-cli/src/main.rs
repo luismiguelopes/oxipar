@@ -7,9 +7,26 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use oxipar_core::{
-    CreateOptions, IssueKind, LoadResult, PacketDefect, RecoverySet, Redundancy, Slicing,
-    VolumeScheme, create_set, discover_volumes, load_files,
+    CreateError, CreateOptions, FileStatus, IssueKind, LoadResult, Outcome, PacketDefect,
+    RecoverySet, Redundancy, Slicing, VerifyOptions, VerifyReport, VolumeScheme, create_set,
+    discover_volumes, load_files, verify_set,
 };
+
+/// Exit codes, the same as par2cmdline's.
+mod exit {
+    /// Success; for `verify`, every file is correct.
+    pub const SUCCESS: u8 = 0;
+    /// `verify`: damage found, and repair is possible.
+    pub const REPAIR_POSSIBLE: u8 = 1;
+    /// `verify`: damage found, and repair is not possible.
+    pub const REPAIR_NOT_POSSIBLE: u8 = 2;
+    /// Invalid command line or options, or an input that cannot be used.
+    pub const INVALID_ARGUMENTS: u8 = 3;
+    /// Critical packets (Main, file descriptions) are missing.
+    pub const INSUFFICIENT_CRITICAL_DATA: u8 = 4;
+    /// Reading or writing failed.
+    pub const IO_ERROR: u8 = 6;
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -65,6 +82,26 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Verify the files protected by a PAR2 set.
+    ///
+    /// Exit code: 0 all files correct, 1 repair possible, 2 repair not possible,
+    /// 3 invalid arguments, 4 critical packets missing.
+    Verify {
+        /// Directory the stored file names are relative to (default: the directory of
+        /// the .par2 file).
+        #[arg(short = 'B', long = "base-path")]
+        base_path: Option<PathBuf>,
+        /// Threads used to read and check files (default: one per logical CPU).
+        #[arg(short = 't', long)]
+        threads: Option<usize>,
+        /// Print only the conclusion.
+        #[arg(short = 'q', long)]
+        quiet: bool,
+        /// The .par2 file. Its recovery volumes (`.volXX+YY.par2`) are loaded too.
+        file: PathBuf,
+        /// Other files to search for data, such as renamed copies.
+        extra: Vec<PathBuf>,
+    },
     /// Show the contents of a PAR2 set.
     Inspect {
         /// A .par2 file. Its recovery volumes (`.volXX+YY.par2`) are loaded too.
@@ -78,7 +115,17 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() {
+                ExitCode::from(exit::INVALID_ARGUMENTS)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
     match cli.command {
         Command::Create {
             slice_size,
@@ -112,6 +159,13 @@ fn main() -> ExitCode {
             };
             create(output, &files, &options)
         }
+        Command::Verify {
+            base_path,
+            threads,
+            quiet,
+            file,
+            extra,
+        } => verify(file, extra, base_path, threads, quiet),
         Command::Inspect {
             file,
             extra,
@@ -152,8 +206,146 @@ fn create(mut output: PathBuf, files: &[PathBuf], options: &CreateOptions) -> Ex
         }
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::from(2)
+            ExitCode::from(match e {
+                CreateError::Io(_) => exit::IO_ERROR,
+                _ => exit::INVALID_ARGUMENTS,
+            })
         }
+    }
+}
+
+fn verify(
+    file: PathBuf,
+    extra: Vec<PathBuf>,
+    base_path: Option<PathBuf>,
+    threads: Option<usize>,
+    quiet: bool,
+) -> ExitCode {
+    let loaded = collect_paths(file.clone(), Vec::new(), false).and_then(|p| load_files(&p));
+    let result = match loaded {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(exit::INVALID_ARGUMENTS);
+        }
+    };
+    let Some(set) = result.primary_set() else {
+        eprintln!("error: no PAR2 packets found");
+        return ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA);
+    };
+    let base_dir = base_path.unwrap_or_else(|| {
+        file.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
+    });
+    let options = VerifyOptions {
+        base_dir,
+        extra_files: extra,
+        threads,
+    };
+    let report = match verify_set(set, &options) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA);
+        }
+    };
+    if !quiet {
+        println!(
+            "Loaded {} file(s), {} damaged packet(s) skipped.",
+            result.sources.len(),
+            result.issues.len()
+        );
+        print_verify(&report);
+    }
+    let outcome = report.outcome();
+    print_conclusion(&report, outcome);
+    ExitCode::from(match outcome {
+        Outcome::AllCorrect => exit::SUCCESS,
+        Outcome::RepairPossible => exit::REPAIR_POSSIBLE,
+        Outcome::RepairNotPossible => exit::REPAIR_NOT_POSSIBLE,
+        Outcome::InsufficientCriticalData => exit::INSUFFICIENT_CRITICAL_DATA,
+    })
+}
+
+fn print_verify(report: &VerifyReport) {
+    let in_set = report.files.iter().filter(|f| f.in_recovery_set).count();
+    println!(
+        "Recovery set: {in_set} file(s), {} data slice(s) of {} bytes.",
+        report.total_slices(),
+        report.slice_size
+    );
+    let name_of = |id| {
+        report
+            .files
+            .iter()
+            .find(|f| f.file_id == id)
+            .map_or_else(|| id.to_string(), |f| f.name.clone())
+    };
+    for f in &report.files {
+        let state = match &f.status {
+            FileStatus::Complete => "ok".to_owned(),
+            FileStatus::Missing => "missing".to_owned(),
+            FileStatus::Damaged => match f.matches {
+                Some(id) => format!("damaged (it is a copy of \"{}\")", name_of(id)),
+                None if f.has_slice_checksums => format!(
+                    "damaged ({} of {} slices found)",
+                    f.slices_found_here, f.slice_count
+                ),
+                None => "damaged (no slice checksums)".to_owned(),
+            },
+            FileStatus::Unreadable(e) => format!("unreadable: {e}"),
+            FileStatus::UnsafeName(reason) => format!("not checked: unsafe name ({reason})"),
+        };
+        let note = if f.in_recovery_set {
+            ""
+        } else {
+            " [not in recovery set]"
+        };
+        println!("  {:<40} {state}{note}", format!("\"{}\"", f.name));
+    }
+    for e in &report.extras {
+        let state = match (&e.error, e.matches) {
+            (Some(err), _) => format!("unreadable: {err}"),
+            (None, Some(id)) => format!("is a copy of \"{}\"", name_of(id)),
+            (None, None) => format!("{} slice(s) found", e.slices_found),
+        };
+        println!(
+            "  {:<40} {state} [extra]",
+            format!("\"{}\"", e.path.display())
+        );
+    }
+    for id in &report.missing_descriptions {
+        println!("  file {id}: no description packet found");
+    }
+}
+
+fn print_conclusion(report: &VerifyReport, outcome: Outcome) {
+    if outcome == Outcome::InsufficientCriticalData {
+        println!(
+            "Critical packets are missing for {} file(s): repair is not possible.",
+            report.missing_descriptions.len()
+        );
+        return;
+    }
+    if outcome == Outcome::AllCorrect {
+        println!("All files are correct, repair is not required.");
+        return;
+    }
+    let (available, total) = (report.available_slices(), report.total_slices());
+    let (missing, recovery) = (report.missing_slices(), report.recovery_slices);
+    println!("Data slices available: {available} of {total}.");
+    println!("Recovery slices available: {recovery}.");
+    if outcome == Outcome::RepairPossible {
+        println!(
+            "Repair is possible: {missing} recovery slice(s) needed, {} to spare.",
+            recovery - missing
+        );
+    } else {
+        println!(
+            "Repair is not possible: {} more recovery slice(s) needed.",
+            missing - recovery
+        );
     }
 }
 
@@ -163,7 +355,7 @@ fn inspect(file: PathBuf, extra: Vec<PathBuf>, no_volumes: bool) -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::from(2);
+            return ExitCode::from(exit::INVALID_ARGUMENTS);
         }
     };
     print_report(&result);
@@ -171,7 +363,7 @@ fn inspect(file: PathBuf, extra: Vec<PathBuf>, no_volumes: bool) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         eprintln!("error: no usable recovery set found (no valid Main packet)");
-        ExitCode::from(1)
+        ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA)
     }
 }
 
