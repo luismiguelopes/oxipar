@@ -195,6 +195,28 @@ were derived by comparing the output of par2cmdline for many option combinations
 - **Empty files are silently dropped.** They get no FileDesc packet and no Main entry,
   not even in the non-recovery set (fixture `tests/fixtures/withempty/`).
 
+## Verification (observed, par2cmdline 2.0.0)
+
+Derived by running `par2 verify` on damaged copies of a set; see the cross-validation
+tests in `crates/oxipar-cli/tests/crossval.rs`.
+
+- **Exit codes:** 0 all files correct; 1 repair possible (also when every slice is
+  found but a file must be rebuilt, e.g. shifted or extended); 2 repair not
+  possible; 3 invalid arguments or no such `.par2`; 4 Main packet missing; 6 when
+  every File Description packet is missing.
+- **Counting:** "N out of M data blocks available" counts every slice of the
+  recovery set found intact anywhere; repair is possible when the missing slices
+  are no more than the valid recovery slices loaded.
+- **Moved slices are found** at any byte offset, in the file itself, in other files
+  of the set and in extra files given on the command line. A file whose whole
+  content is another file of the set is reported as "is a match for".
+- **Short last slice:** found right after its predecessor, or ending a file, but
+  not at its original offset. So a file smaller than one slice that has grown is
+  reported as "no data found". oxipar finds it there too.
+- **Without IFSC packets** a damaged file contributes no slices; an intact or
+  renamed file is still recognised by its full MD5.
+- A damaged packet in a volume is skipped; the other packets are still used.
+
 ## Ambiguities found in the spec
 
 1. The header MD5 note ("includes the length as if it were appended") is unclear. In
@@ -218,3 +240,5 @@ were derived by comparing the output of par2cmdline for many option combinations
     variant is the one used.
 11. The spec gives no rule for conflicting duplicates (two valid packets with the same
     type and file ID but different contents).
+12. The spec does not say where a client should look for a file's zero-padded last
+    slice once the file has changed. Observed behaviour is above (Verification).
