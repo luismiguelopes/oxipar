@@ -19,7 +19,7 @@ use crate::hashing::{FileHashes, MD5_16K_LEN, SliceHasherPool, WholeFilePool};
 use crate::packet::{HEADER_LEN, PacketType, encode_packet};
 use crate::recovery::{
     PlanError, VolumePlan, VolumeScheme, plan_volumes, shift_plans, slices_for_percent,
-    volume_file_names, write_volume_with,
+    volume_file_names, write_volume,
 };
 use crate::volume::split_par2_name;
 
@@ -63,13 +63,19 @@ pub enum CreateError {
         /// Why it was rejected.
         reason: &'static str,
     },
+    /// An input is a directory or something else that is not a regular file.
+    #[error("{} is not a regular file", .0.display())]
+    NotAFile(PathBuf),
+    /// The name of the set to create does not end in `.par2`.
+    #[error("{}: the output name must end in .par2", .0.display())]
+    InvalidOutputName(PathBuf),
     /// Two input files map to the same name in the set.
     #[error("file name {0:?} appears more than once")]
     DuplicateName(String),
     /// The hashes given for a file do not match the slice size.
     #[error("hashes of {0:?} were computed with a different slice size")]
     SliceMismatch(String),
-    /// An empty file was passed to [`IndexSet::new`]. Empty files carry no data,
+    /// An input file is empty. Empty files carry no data,
     /// and par2cmdline leaves them out of the set, so they must be filtered first.
     #[error("{0:?} is empty; empty files cannot be part of a recovery set")]
     EmptyFile(String),
@@ -170,6 +176,7 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// The files to protect, found from the paths given on the command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InputFiles {
     /// The files, in the order given; the contents of a directory sorted by name.
     pub files: Vec<PathBuf>,
@@ -295,7 +302,7 @@ pub fn choose_slice_size(lengths: &[u64], target: u64) -> Result<u64, CreateErro
 
 /// One file of a set being created.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewFile {
+pub(crate) struct NewFile {
     /// Name in the set (`/`-separated, relative).
     pub name: String,
     /// The file's hashes, computed with the set's slice size.
@@ -304,6 +311,7 @@ pub struct NewFile {
 
 /// The critical packets of a new recovery set.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IndexSet {
     /// The Recovery Set ID: MD5 of the Main packet body.
     pub set_id: RecoverySetId,
@@ -324,7 +332,11 @@ impl IndexSet {
     /// The order of `files` only affects the order of the Unicode Filename packets.
     /// par2cmdline writes them in the order its file-hashing threads finish, which
     /// matches the command-line order when it runs with `-T1`.
-    pub fn new(slice_size: u64, files: Vec<NewFile>, creator: &str) -> Result<Self, CreateError> {
+    pub(crate) fn new(
+        slice_size: u64,
+        files: Vec<NewFile>,
+        creator: &str,
+    ) -> Result<Self, CreateError> {
         if slice_size == 0 || !slice_size.is_multiple_of(4) {
             return Err(CreateError::InvalidSliceSize(slice_size));
         }
@@ -493,6 +505,7 @@ impl Default for CreateOptions {
 
 /// What [`create_set`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CreateReport {
     /// The critical packets that were written.
     pub set: IndexSet,
@@ -563,10 +576,7 @@ pub fn create_set(
     for (order, path) in inputs.iter().enumerate() {
         let meta = fs::metadata(path).map_err(|e| io_err(path, e))?;
         if !meta.is_file() {
-            return Err(CreateError::InvalidName {
-                name: path.display().to_string(),
-                reason: "not a regular file",
-            });
+            return Err(CreateError::NotAFile(path.clone()));
         }
         let name = name_relative_to(&base, path)?;
         if meta.len() == 0 {
@@ -631,10 +641,7 @@ pub fn create_set(
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| split_par2_name(n).map(|(b, _)| b.to_owned()))
-        .ok_or_else(|| CreateError::InvalidName {
-            name: output.display().to_string(),
-            reason: "output name must end in .par2",
-        })?;
+        .ok_or_else(|| CreateError::InvalidOutputName(output.to_path_buf()))?;
     let dir = output.parent().unwrap_or(Path::new(""));
     let volume_paths: Vec<PathBuf> = volume_file_names(&stem, &plans, options.scheme)
         .into_iter()
@@ -806,7 +813,7 @@ fn write_outputs(
         let start = plan.first as usize - base;
         let exponents: Vec<u32> = (plan.first..plan.first + plan.count).collect();
         write_new_file(path, written, |w| {
-            write_volume_with(w, set, &exponents, |j, buf| {
+            write_volume(w, set, &exponents, |j, buf| {
                 buf.clear();
                 if let Some(outputs) = &mut recovery {
                     buf.extend_from_slice(outputs.get(start + j));
@@ -857,7 +864,7 @@ fn write_in_passes(
         let exponents: Vec<u32> = (plan.first..plan.first + plan.count).collect();
         let mut offsets = Vec::new();
         write_new_file(path, written, |w| {
-            offsets = write_volume_with(w, set, &exponents, |j, buf| {
+            offsets = write_volume(w, set, &exponents, |j, buf| {
                 buf.clear();
                 if let Some(outputs) = &mut first {
                     buf.extend_from_slice(outputs.get(start + j));

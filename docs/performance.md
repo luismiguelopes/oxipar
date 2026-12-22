@@ -42,7 +42,7 @@ vectorises.
 - **Hashing.** Slice MD5 and CRC32 run on up to 4 helper threads. The whole-file MD5
   stays on the main thread, because it is sequential by nature.
 
-The previous single-threaded encoder is kept as `recovery::ReferenceEncoder`. The
+The previous single-threaded encoder is kept for the tests (`recovery::ReferenceEncoder`). The
 fast encoder is tested against it on odd sizes, partial slices, small and large
 `R`, and 1, 3 or 8 threads, and the AVX2 build is tested against the generic one.
 Output stays byte-identical to par2cmdline (Phase 4 tests).

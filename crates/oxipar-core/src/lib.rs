@@ -46,9 +46,8 @@
 //! - Verification: [`verify_set`] searches the files, and any extra files, for
 //!   slices at any offset and returns a [`VerifyReport`].
 //! - Repair: [`repair_set`] rebuilds damaged and missing files from that report.
-//! - Building blocks: the packet format ([`packet`], [`body`], [`scanner`]),
-//!   hashing ([`hashing`]), GF(2^16) arithmetic ([`gf16`]) and the Reed-Solomon
-//!   encoder ([`encoder`], [`recovery`]).
+//! - Building blocks: the packet format ([`packet`], [`body`], [`scanner`]). The
+//!   Reed-Solomon encoder and the hashing are internal.
 //!
 //! ## Features
 //!
@@ -69,13 +68,13 @@ pub mod body;
 pub mod cpus;
 mod crc;
 pub mod create;
-pub mod encoder;
+mod encoder;
 mod error;
-pub mod gf16;
+mod gf16;
 pub mod hash;
-pub mod hashing;
+mod hashing;
 pub mod packet;
-pub mod recovery;
+mod recovery;
 pub mod repair;
 pub mod scanner;
 mod set;
@@ -89,15 +88,13 @@ pub use body::{
     UnicodeNamePacket,
 };
 pub use create::{
-    CreateError, CreateOptions, CreateReport, IndexSet, InputFiles, NewFile, Redundancy, Slicing,
+    CreateError, CreateOptions, CreateReport, IndexSet, InputFiles, Redundancy, Slicing,
     collect_inputs, create_set,
 };
-pub use encoder::RecoveryEncoder;
 pub use error::Error;
 pub use hash::{FileId, Md5Hash, RecoverySetId};
-pub use hashing::{FileHasher, FileHashes, hash_reader};
 pub use packet::{PacketHeader, PacketType};
-pub use recovery::{VolumePlan, VolumeScheme};
+pub use recovery::{PlanError, VolumePlan, VolumeScheme};
 pub use repair::{
     RepairAction, RepairError, RepairOptions, RepairReport, RepairedFile, repair_set,
 };

@@ -2,6 +2,7 @@
 //! computed in a single pass over the data.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -15,6 +16,7 @@ use crate::hash::Md5Hash;
 pub const MD5_16K_LEN: u64 = 16 * 1024;
 
 /// Read buffer size used by [`hash_reader`].
+#[cfg(test)]
 const READ_CHUNK: usize = 1024 * 1024;
 
 /// Zero bytes used to pad the last slice of a file.
@@ -117,6 +119,7 @@ impl FileHasher {
 }
 
 /// Hashes everything `reader` yields.
+#[cfg(test)]
 pub fn hash_reader<R: Read>(mut reader: R, slice_size: u64) -> io::Result<FileHashes> {
     let mut hasher = FileHasher::new(slice_size);
     let mut buf = vec![0u8; READ_CHUNK];
@@ -156,11 +159,6 @@ pub struct WholeFileHasher {
 }
 
 impl WholeFileHasher {
-    /// Creates an empty hasher.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Feeds the next bytes of the file.
     pub fn update(&mut self, data: &[u8]) {
         self.full.update(data);
@@ -440,7 +438,7 @@ mod tests {
         let data: Vec<u8> = (0..50_000u32).map(|i| (i * 13 % 256) as u8).collect();
         let expected = hash_reader(&data[..], 4096).unwrap();
         let mut pool = SliceHasherPool::new(4096, 3, 12);
-        let mut whole = WholeFileHasher::new();
+        let mut whole = WholeFileHasher::default();
         for (i, chunk) in data.chunks(4096).enumerate() {
             whole.update(chunk);
             pool.submit(i, chunk.to_vec());

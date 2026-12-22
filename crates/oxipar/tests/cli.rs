@@ -371,6 +371,29 @@ fn purge_after_repair_and_verify() {
     assert!(!names_in(dir).iter().any(|n| n.ends_with(".par2")));
 }
 
+/// macOS and Windows do not allow such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn repair_and_purge_in_a_directory_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::with_basic_inputs("not-utf8");
+    let dir = tmp.path().join(std::ffi::OsStr::from_bytes(b"d\xff"));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::rename(tmp.path().join("random.bin"), dir.join("random.bin")).unwrap();
+    let run = |args: &[&std::ffi::OsStr]| Command::new(BIN).args(args).output().unwrap();
+    let (set, file) = (dir.join("set.par2"), dir.join("random.bin"));
+    let out = run(&["create".as_ref(), set.as_ref(), file.as_ref()]);
+    assert!(out.status.success(), "{out:?}");
+    let original = std::fs::read(&file).unwrap();
+    let mut damaged = original.clone();
+    damaged[1000] ^= 1;
+    std::fs::write(&file, damaged).unwrap();
+    let out = run(&["repair".as_ref(), "-p".as_ref(), set.as_ref()]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(names_in(&dir), ["random.bin"]);
+}
+
 #[test]
 fn purge_keeps_everything_when_repair_is_impossible() {
     let tmp = TempDir::with_basic_inputs("nopurge");

@@ -530,6 +530,7 @@ fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
                         RepairAction::Renamed { from } => {
                             format!("renamed from \"{}\"", from.display())
                         }
+                        other => format!("{other:?}"),
                     };
                     let backup = f.backup.as_ref().map_or_else(String::new, |b| {
                         format!(", damaged file kept as \"{}\"", b.display())
@@ -563,7 +564,7 @@ fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
 
 /// Deletes the PAR2 files that were loaded and the given backups (`-p`).
 fn purge(result: &LoadResult, backups: &[PathBuf], quiet: u8) -> Result<(), ExitCode> {
-    let par2 = result.sources.iter().map(|s| PathBuf::from(&s.name));
+    let par2 = result.sources.iter().filter_map(|s| s.path.clone());
     for path in par2.chain(backups.iter().cloned()) {
         match std::fs::remove_file(&path) {
             Ok(()) => {
@@ -609,6 +610,7 @@ fn print_verify(report: &VerifyReport) {
             },
             FileStatus::Unreadable(e) => format!("unreadable: {e}"),
             FileStatus::UnsafeName(reason) => format!("not checked: unsafe name ({reason})"),
+            other => format!("{other:?}"),
         };
         let note = if f.in_recovery_set {
             ""

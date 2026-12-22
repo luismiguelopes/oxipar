@@ -8,6 +8,7 @@
 use std::io::{self, Write};
 
 use crate::create::IndexSet;
+#[cfg(test)]
 use crate::gf16::{MulTable, input_constant_logs, recovery_factor};
 use crate::hash::RecoverySetId;
 use crate::packet::{PacketType, encode_packet};
@@ -18,6 +19,7 @@ pub const MAX_RECOVERY_SLICES: u32 = 65535;
 
 /// The simple, single-threaded reference encoder: one table-driven
 /// multiply-accumulate per (input, output) pair.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct ReferenceEncoder {
     slice_size: usize,
@@ -26,6 +28,7 @@ pub struct ReferenceEncoder {
     outputs: Vec<Vec<u8>>,
 }
 
+#[cfg(test)]
 impl ReferenceEncoder {
     /// Prepares an encoder for `input_slices` input slices of `slice_size` bytes,
     /// producing one recovery slice per exponent.
@@ -78,6 +81,7 @@ pub enum VolumeScheme {
 
 /// One recovery volume file: a run of consecutive exponents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VolumePlan {
     /// First exponent in the file.
     pub first: u32,
@@ -87,6 +91,7 @@ pub struct VolumePlan {
 
 /// Errors in planning recovery volumes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum PlanError {
     /// More recovery slices than PAR2 can address.
     #[error("{0} recovery slices exceed the limit of {MAX_RECOVERY_SLICES}")]
@@ -228,19 +233,10 @@ pub fn volume_file_names(base: &str, plans: &[VolumePlan], scheme: VolumeScheme)
 /// IFSCs, cycled in that order), spread evenly: after recovery packet `j` come the
 /// critical packets `floor(j*T/k)..floor((j+1)*T/k)`, where `T` is the total number
 /// of critical packets in the file.
-pub fn write_volume<W: Write>(out: W, set: &IndexSet, slices: &[(u32, &[u8])]) -> io::Result<()> {
-    let exponents: Vec<u32> = slices.iter().map(|&(e, _)| e).collect();
-    write_volume_with(out, set, &exponents, |j, buf| {
-        buf.clear();
-        buf.extend_from_slice(slices[j].1);
-    })
-    .map(|_| ())
-}
-
-/// Like [`write_volume`], with the data of the `j`-th recovery slice written into the
-/// buffer by `data(j, buffer)`, one slice at a time. Returns the offset of every
-/// recovery slice packet in the file.
-pub(crate) fn write_volume_with<W: Write>(
+///
+/// `data(j, buffer)` writes the data of the `j`-th recovery slice into the buffer, one
+/// slice at a time. Returns the offset of every recovery slice packet in the file.
+pub(crate) fn write_volume<W: Write>(
     mut out: W,
     set: &IndexSet,
     exponents: &[u32],

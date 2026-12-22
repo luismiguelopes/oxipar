@@ -124,6 +124,11 @@ fn refuses_to_overwrite_and_rejects_outside_files() {
     let err = create_set(&other, &[fixture("withempty/part.bin")], &options).unwrap_err();
     assert!(matches!(err, CreateError::InvalidName { .. }));
     assert!(!other.exists());
+    let err = create_set(&other, &[fixture("basic/sub")], &options).unwrap_err();
+    assert!(matches!(err, CreateError::NotAFile(_)), "{err}");
+    let wrong = tmp.path().join("set.txt");
+    let err = create_set(&wrong, &[fixture("basic/small.txt")], &options).unwrap_err();
+    assert!(matches!(err, CreateError::InvalidOutputName(_)), "{err}");
 
     let options = CreateOptions {
         base_path: Some(fixture("withempty")),

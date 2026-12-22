@@ -57,6 +57,7 @@ pub fn log2(a: u16) -> Option<u16> {
 }
 
 /// Raises `a` to the power `e`.
+#[cfg(test)]
 pub fn pow(a: u16, e: u32) -> u16 {
     match log2(a) {
         None if e == 0 => 1,
@@ -110,12 +111,14 @@ pub fn recovery_factor(constant_log: u16, exponent: u32) -> u16 {
 }
 
 /// Multiplication by a fixed factor via two 256-entry tables.
+#[cfg(test)]
 #[derive(Clone)]
 pub struct MulTable {
     low: [u16; 256],
     high: [u16; 256],
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for MulTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MulTable")
@@ -124,6 +127,7 @@ impl std::fmt::Debug for MulTable {
     }
 }
 
+#[cfg(test)]
 impl MulTable {
     /// Builds the tables for `factor`.
     pub fn new(factor: u16) -> Self {

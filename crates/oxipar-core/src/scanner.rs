@@ -29,6 +29,7 @@ const CHUNK: usize = 1024 * 1024;
 /// Where a Recovery Slice's data lives in its source. The data is never loaded by
 /// the scanner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecoverySliceRef {
     /// The recovery exponent.
     pub exponent: u32,
@@ -40,6 +41,7 @@ pub struct RecoverySliceRef {
 
 /// The decoded contents of a valid packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PacketBody {
     /// A Main packet.
     Main(MainPacket),
@@ -59,6 +61,7 @@ pub enum PacketBody {
 
 /// A valid packet found in the stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScannedPacket {
     /// Absolute offset of the packet's first byte (its magic).
     pub offset: u64,
@@ -70,6 +73,7 @@ pub struct ScannedPacket {
 
 /// Why a packet candidate (a position where the magic was found) was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum PacketDefect {
     /// The header's length field is impossible.
     #[error("invalid header: {0}")]
@@ -95,6 +99,7 @@ pub enum PacketDefect {
 
 /// A rejected packet candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RejectedPacket {
     /// Absolute offset of the magic.
     pub offset: u64,
@@ -107,6 +112,7 @@ pub struct RejectedPacket {
 
 /// One item produced by [`PacketScanner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ScanEvent {
     /// A valid packet.
     Packet(ScannedPacket),

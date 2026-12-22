@@ -59,6 +59,7 @@ pub struct VerifyOptions {
 
 /// Why a set cannot be verified at all.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum VerifyError {
     /// The Main packet was not found, so the set's files and slice size are unknown.
     #[error("the Main packet is missing: the set cannot be verified")]
@@ -70,6 +71,7 @@ pub enum VerifyError {
 
 /// The state of one file of the set.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FileStatus {
     /// The file exists and its size and MD5 match.
     Complete,
@@ -86,6 +88,7 @@ pub enum FileStatus {
 
 /// Verification result for one file of the set.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileReport {
     /// The file's ID.
     pub file_id: FileId,
@@ -112,6 +115,7 @@ pub struct FileReport {
 
 /// Verification result for one extra file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ExtraReport {
     /// The file.
     pub path: PathBuf,
@@ -125,6 +129,7 @@ pub struct ExtraReport {
 
 /// Where an intact copy of a slice was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SliceLocation {
     /// Index into [`VerifyReport::sources`].
     pub source: usize,
@@ -147,6 +152,7 @@ pub enum Outcome {
 
 /// The result of [`verify_set`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifyReport {
     /// Slice size of the set.
     pub slice_size: u64,

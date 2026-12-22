@@ -30,6 +30,7 @@ pub const TYPE_UNI_FILE_N: [u8; 16] = *b"PAR 2.0\0UniFileN";
 
 /// The type of a packet, as stored at offset 48 of its header.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PacketType {
     /// Main packet: slice size and the list of file IDs.
     Main,
@@ -109,6 +110,7 @@ impl fmt::Debug for PacketType {
 
 /// Why a 64-byte header was rejected before its hash could be checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum HeaderError {
     /// The first 8 bytes are not [`MAGIC`].
     #[error("bad magic")]
