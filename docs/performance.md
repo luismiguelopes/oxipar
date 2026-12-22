@@ -21,7 +21,8 @@ vectorises.
   then 4 XORs per word, one table per nibble of `f`. The precomputation (76 passes)
   is shared by all `R` outputs. With fewer than 12 outputs, the encoder XORs the 16
   doublings `x * 2^j` for the bits set in `f` instead.
-- **Cache blocking and layout.** Inputs are buffered in batches of up to 32 MiB.
+- **Cache blocking and layout.** Inputs are buffered in batches of up to 32 MiB,
+  or 16 slices when that is more.
   Batches and outputs are stored chunk-major: all input chunks for one chunk
   position, then all output chunks for it, are contiguous. Memory is then read in
   long sequential runs that the hardware prefetcher follows; with per-slice buffers,
@@ -161,11 +162,71 @@ writing the 512 MiB file).
 | 10% of slices corrupted  | 3.40 s |     17.60 s |            4.93 s |
 | last 5% cut off          | 2.61 s |      9.37 s |            2.58 s |
 
+## Memory (0.1.1)
+
+0.1.0 took half of the physical memory by default, and with large slices that made
+creation several times slower than a small limit. There were three causes:
+
+1. **The default** ignored what other programs were using.
+2. **The limit was not respected.** Finishing a pass copied every output before
+   freeing the original, so creation peaked at about twice `-m`. The outputs now stay
+   in the encoder's layout and are converted a few at a time while they are written.
+3. **Batches too small.** A batch was at most 32 MiB, so with a high limit and large
+   slices it held one or two inputs, and every batch goes through all the outputs in
+   memory. Batches now hold at least 16 inputs, counted in the limit.
+
+Batch size alone, 301 MiB of outputs, 4 threads, compute only (MiB/s of input):
+
+| Inputs per batch |  1 |  2 |  4 |  9 |      18 |      32 |  64 |
+|------------------|---:|---:|---:|---:|--------:|--------:|----:|
+| MiB/s            | 28 | 47 | 74 | 97 | 100-122 | 105-115 | 109 |
+
+Creation, 30 GB of random data in 6 files, slices of 39 MB, 301 recovery slices
+(11.7 GB), on the MacBook Pro above (16 GB, in normal use). One run each, two for the
+new default. All the volumes compared were byte-identical.
+
+| Version | `-m`            |          Time | Peak memory (footprint) |
+|---------|-----------------|--------------:|------------------------:|
+| 0.1.0   | default (8 GiB) |        2029 s |               16458 MiB |
+| 0.1.0   | 2048            |         366 s |                4169 MiB |
+| new     | default (1024)  | 293 s / 280 s |       984 MiB / 909 MiB |
+| new     | 256             |         249 s |                 283 MiB |
+| new     | 512             |         341 s |                 495 MiB |
+| new     | 2048            |         281 s |                1783 MiB |
+| new     | 4096            |         259 s |                3587 MiB |
+
+The same with 5 GB of input, interleaved runs:
+
+| `-m`     | 256                 | 512           | 1024                        | 2048                |
+|----------|--------------------:|--------------:|----------------------------:|--------------------:|
+| Time (s) | 111 / 108 / 112     | 134 / 119     | 137 / 133 / 117 / 125       | 105 / 110 / 106     |
+
+There is no trend with the limit, but 1024 was 10-20% slower than 256 and 2048 here.
+The CPU time is about the same, so the difference is spent waiting, most likely for
+the disk; the cause is not known. Each of these runs moves 23-30 GB to and from the
+disk for 11.7 GB of recovery data: with several passes, the volumes are first
+written with zeros after the first range, then filled in.
+
+Repair, 5 GB file, slices of 39 MB, 100 of them damaged, one run each; every repaired
+file was identical to the original:
+
+| Version | `-m`           |   Time | Peak memory (footprint) |
+|---------|----------------|-------:|------------------------:|
+| 0.1.0   | 2048           | 74.5 s |                2238 MiB |
+| new     | 2048           | 75.6 s |                2014 MiB |
+| new     | default (1024) | 65.6 s |                 935 MiB |
+| new     | 512            | 63.7 s |                 980 MiB |
+
+With 512, the peak is above the limit: verification comes first and has its own
+memory (see "Verification memory" below), which `-m` does not control. Verifying the
+damaged file alone peaks at 884 MiB.
+
 ## Known limits and next steps
 
-- **Memory limit (Phase 8).** Creation holds the `R` recovery slices in memory
-  (`R x slice size`, e.g. ~53 MB for 512 MiB at 10%), repair `2 x m x slice size`.
-  When that exceeds the limit (`-m`, default half of the RAM), the work is split
+- **Memory limit (Phase 8, revised in 0.1.1).** Creation holds the `R` recovery
+  slices in memory (`R x slice size`, e.g. ~53 MB for 512 MiB at 10%), repair
+  `2 x m x slice size`, plus two batches of input slices. When that exceeds the limit
+  (`-m`, default 1 GiB at most, see "Memory" above), the work is split
   into passes over byte ranges of the slices, as par2cmdline does: byte range
   `[a, b)` of every output depends only on range `[a, b)` of every input. Creation
   computes the first range while reading the files for their hashes, writes the

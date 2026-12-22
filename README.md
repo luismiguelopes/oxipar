@@ -114,7 +114,7 @@ The options follow par2cmdline (`oxipar <command> --help` lists them all):
 | `-R`, `-L` | create | Recurse into directories; follow symbolic links to files |
 | `-a` | all | The .par2 file, so that every argument is a data file |
 | `-B` | all | Base directory of the stored names |
-| `-m` | all | Memory for recovery data in MiB (default: half the RAM); more passes if needed |
+| `-m` | all | Memory for recovery data and input buffers in MiB (default: 1024, less on machines short of memory); more passes if needed |
 | `-t` | all | Threads |
 | `-q`, `-v` | all | Less (`-q`: conclusion only, `-q -q`: nothing) or more output |
 | `-p` | verify, repair | When no damage remains, delete the PAR2 files and the backups made |
@@ -122,6 +122,14 @@ The options follow par2cmdline (`oxipar <command> --help` lists them all):
 | `-i` | repair | Replace damaged files without a backup |
 | `--full-hash` | verify, repair | Also check the MD5 of every whole file |
 | `@FILE`, `@` | all | Read file names from FILE, or from standard input |
+
+When the recovery data does not fit in the memory limit, the input is read again,
+in parts, once per extra pass. That costs little: between 256 MiB and 4 GiB the time
+changes by tens of percent at most, with no clear trend (see
+[docs/performance.md](docs/performance.md)), while a limit that pushes the system into
+swap can make it several times slower. On hard disks, a higher `-m`
+can help, because it means fewer seeks. Reading and hashing need some memory on top of
+the limit, a few slices' worth: it shows when slices are tens of megabytes.
 
 By default, creation uses one thread per physical core and verification one per
 logical CPU. For the same files and options, every file oxipar writes is

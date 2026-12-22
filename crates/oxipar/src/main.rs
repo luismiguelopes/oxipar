@@ -57,8 +57,9 @@ struct Common {
     /// verify).
     #[arg(short = 't', long)]
     threads: Option<usize>,
-    /// Memory for recovery data, in MiB (default: half of the physical memory).
-    /// When it does not fit, the work is done in several passes.
+    /// Memory for recovery data and input buffers, in MiB (default: 1024, less when
+    /// the machine is short of memory). When the recovery data does not fit, the
+    /// work is done in several passes, which costs little; swapping costs far more.
     #[arg(short = 'm', long)]
     memory: Option<u64>,
     /// Less output: -q prints only the conclusion, -q -q nothing.

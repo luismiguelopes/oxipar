@@ -297,9 +297,11 @@ pub(crate) struct SliceHasherPool {
 }
 
 impl SliceHasherPool {
-    /// Starts `threads` workers (at least 1) for slices of `slice_size` bytes.
-    pub fn new(slice_size: u64, threads: usize) -> Self {
-        let (job_tx, job_rx) = mpsc::sync_channel::<SliceJob>(4 * threads.max(1));
+    /// Starts `threads` workers (at least 1) for slices of `slice_size` bytes. At
+    /// most `queue` slices wait for a worker (never more than 4 per worker).
+    pub fn new(slice_size: u64, threads: usize, queue: usize) -> Self {
+        let queue = queue.clamp(1, 4 * threads.max(1));
+        let (job_tx, job_rx) = mpsc::sync_channel::<SliceJob>(queue);
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (result_tx, results) = mpsc::channel();
         let workers = (0..threads.max(1))
@@ -437,7 +439,7 @@ mod tests {
     fn pool_matches_sequential_hashing() {
         let data: Vec<u8> = (0..50_000u32).map(|i| (i * 13 % 256) as u8).collect();
         let expected = hash_reader(&data[..], 4096).unwrap();
-        let mut pool = SliceHasherPool::new(4096, 3);
+        let mut pool = SliceHasherPool::new(4096, 3, 12);
         let mut whole = WholeFileHasher::new();
         for (i, chunk) in data.chunks(4096).enumerate() {
             whole.update(chunk);

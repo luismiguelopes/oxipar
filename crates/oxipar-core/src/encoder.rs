@@ -49,9 +49,14 @@ pub fn kernel_name() -> &'static str {
 pub(crate) const WORDS: usize = 128;
 /// With at least this many recovery slices, the nibble-multiple tables pay off.
 const NIBBLE_THRESHOLD: usize = 12;
-/// Upper bound on the memory used to buffer one batch of input slices (two batches
-/// exist at once: one being filled, one being encoded).
+/// Memory used to buffer one batch of input slices (two batches exist at once: one
+/// being filled, one being encoded), unless [`MIN_BATCH`] slices need more.
 const BATCH_BYTES: usize = 32 << 20;
+/// Input slices per batch below which encoding slows down. Every batch reads and
+/// writes all the outputs once; when they are larger than the cache, that takes
+/// longer than the arithmetic unless enough inputs share it. With 301 MiB of outputs,
+/// 1 input per batch was 4 times slower than 16, and more than 16 gained nothing.
+const MIN_BATCH: usize = 16;
 /// Upper bound on the number of input slices in a batch.
 const MAX_BATCH: usize = 256;
 
@@ -191,16 +196,44 @@ pub(crate) fn encode_chunks_generic(
     }
 }
 
-/// Length of the byte range of every slice processed in one pass, so that `slices`
-/// slices of that length fit in `budget` bytes: the whole slice when they do, else
-/// a multiple of the chunk size (at least one chunk).
-pub(crate) fn pass_len(slice_len: usize, slices: usize, budget: u64) -> usize {
-    let chunk = 2 * WORDS;
-    if slices == 0 || (slices as u64).saturating_mul(slice_len as u64) <= budget {
-        return slice_len;
+/// How the work is split to respect a memory limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemoryPlan {
+    /// Length of the byte range of every slice processed in one pass: the whole slice
+    /// when it fits, else a multiple of the chunk size (at least one chunk).
+    pub(crate) range: usize,
+    /// Bytes to buffer per batch of inputs.
+    batch_bytes: usize,
+}
+
+impl MemoryPlan {
+    /// Splits slices of `slice_len` bytes so that `outputs` ranges held in memory and
+    /// two batches out of `inputs` input ranges fit in `budget` bytes. The batches get
+    /// a quarter of the budget, or more when [`MIN_BATCH`] ranges need it.
+    pub(crate) fn new(slice_len: usize, inputs: usize, outputs: usize, budget: u64) -> Self {
+        let batch_bytes = usize::try_from(budget / 8).map_or(BATCH_BYTES, |b| b.min(BATCH_BYTES));
+        let range = if outputs == 0 {
+            slice_len
+        } else {
+            let buffered = 2 * min_batch(inputs, outputs);
+            let fits = (budget - budget / 4) / outputs as u64;
+            let fits = fits.min(budget / (outputs + buffered) as u64);
+            let fits = usize::try_from(fits).unwrap_or(usize::MAX);
+            let chunk = 2 * WORDS;
+            if fits >= slice_len {
+                slice_len
+            } else {
+                (fits / chunk * chunk).max(chunk).min(slice_len)
+            }
+        };
+        Self { range, batch_bytes }
     }
-    let per_slice = usize::try_from(budget / slices as u64).unwrap_or(usize::MAX);
-    (per_slice / chunk * chunk).clamp(chunk, slice_len)
+}
+
+/// The smallest batch worth encoding: [`MIN_BATCH`], but no more than there are
+/// inputs, nor more than the outputs (few outputs are cheap to go through again).
+fn min_batch(inputs: usize, outputs: usize) -> usize {
+    MIN_BATCH.min(inputs).min(outputs).max(1)
 }
 
 /// Runs the fastest kernel build on chunk-major data: for every chunk position,
@@ -307,10 +340,17 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(slice_size: usize, coefficients: Coefficients, threads: usize) -> Self {
+    fn new(
+        slice_size: usize,
+        coefficients: Coefficients,
+        threads: usize,
+        batch_bytes: usize,
+    ) -> Self {
         let chunks = slice_size.div_ceil(2 * WORDS).max(1);
         let outputs = vec![0u16; chunks * coefficients.outputs() * WORDS];
-        let batch_limit = (BATCH_BYTES / (2 * chunks * WORDS)).clamp(1, MAX_BATCH);
+        let least = min_batch(coefficients.inputs(), coefficients.outputs());
+        let most = coefficients.inputs().clamp(least, MAX_BATCH);
+        let batch_limit = (batch_bytes / (2 * chunks * WORDS)).clamp(least, most);
         Self {
             slice_size,
             chunks,
@@ -406,24 +446,67 @@ impl Engine {
         }));
     }
 
-    /// Returns every output, `slice_size` bytes each.
-    fn finish(mut self) -> Vec<Vec<u8>> {
+    /// Finishes the computation. The input buffers are freed.
+    fn finish(mut self) -> Outputs {
         self.flush();
         self.wait();
-        let count = self.coefficients.outputs();
-        let outputs = self.outputs.take().unwrap_or_default();
-        let mut slices: Vec<Vec<u8>> = (0..count)
-            .map(|_| Vec::with_capacity(self.chunks * 2 * WORDS))
-            .collect();
-        for group in outputs.chunks_exact(count.max(1) * WORDS) {
-            for (slice, chunk) in slices.iter_mut().zip(group.chunks_exact(WORDS)) {
-                slice.extend(chunk.iter().flat_map(|w| w.to_le_bytes()));
+        Outputs {
+            slice_size: self.slice_size,
+            count: self.coefficients.outputs(),
+            data: self.outputs.take().unwrap_or_default(),
+            cached: 0..0,
+            cache: Vec::new(),
+        }
+    }
+}
+
+/// Bytes of outputs that [`Outputs::get`] converts at a time (at least one output).
+const OUTPUT_CACHE_BYTES: usize = 8 << 20;
+
+/// The finished outputs. They stay in the encoder's chunk-major layout and are
+/// converted to plain slices a few at a time: converting all of them at once would
+/// need twice the memory.
+#[derive(Debug)]
+pub(crate) struct Outputs {
+    slice_size: usize,
+    count: usize,
+    /// All outputs in chunk-major layout.
+    data: Vec<u16>,
+    /// The outputs held in `cache`, one after another.
+    cached: std::ops::Range<usize>,
+    cache: Vec<u8>,
+}
+
+impl Outputs {
+    /// The bytes of output `index` (empty if out of range). Fastest in ascending order.
+    pub(crate) fn get(&mut self, index: usize) -> &[u8] {
+        if index >= self.count {
+            return &[];
+        }
+        let chunk = 2 * WORDS;
+        let padded = self.data.len() / self.count * 2;
+        if !self.cached.contains(&index) {
+            let group = (OUTPUT_CACHE_BYTES / padded.max(1)).max(1);
+            self.cached = index..(index + group).min(self.count);
+            self.cache.resize(self.cached.len() * padded, 0);
+            for (position, chunks) in self.data.chunks_exact(self.count * WORDS).enumerate() {
+                let wanted = &chunks[self.cached.start * WORDS..self.cached.end * WORDS];
+                for (slot, words) in wanted.chunks_exact(WORDS).enumerate() {
+                    let at = slot * padded + position * chunk;
+                    let bytes = self.cache[at..at + chunk].chunks_exact_mut(2);
+                    for (pair, word) in bytes.zip(words) {
+                        pair.copy_from_slice(&word.to_le_bytes());
+                    }
+                }
             }
         }
-        for slice in &mut slices {
-            slice.truncate(self.slice_size);
-        }
-        slices
+        let at = (index - self.cached.start) * padded;
+        &self.cache[at..at + self.slice_size]
+    }
+
+    /// Every output as a separate vector.
+    fn into_vecs(mut self) -> Vec<Vec<u8>> {
+        (0..self.count).map(|i| self.get(i).to_vec()).collect()
     }
 }
 
@@ -440,7 +523,8 @@ impl RecoveryEncoder {
     /// producing one recovery slice per exponent. Uses one thread per physical core.
     ///
     /// Memory use is about `exponents.len() * slice_size` bytes for the outputs, plus
-    /// up to 2 x 32 MiB of buffered input.
+    /// two batches of buffered input: 32 MiB each, or 16 slices if that is more.
+    /// [`RecoveryEncoder::finish`] needs the memory of the outputs a second time.
     pub fn new(slice_size: usize, input_slices: usize, exponents: Vec<u32>) -> Self {
         let threads = crate::cpus::default_threads();
         Self::with_threads(slice_size, input_slices, exponents, threads)
@@ -453,11 +537,32 @@ impl RecoveryEncoder {
         exponents: Vec<u32>,
         threads: usize,
     ) -> Self {
+        Self::with_batch(slice_size, input_slices, exponents, threads, BATCH_BYTES)
+    }
+
+    /// An encoder for `range` bytes of every slice, at most `plan.range`.
+    pub(crate) fn planned(
+        plan: MemoryPlan,
+        range: usize,
+        input_slices: usize,
+        exponents: Vec<u32>,
+        threads: usize,
+    ) -> Self {
+        Self::with_batch(range, input_slices, exponents, threads, plan.batch_bytes)
+    }
+
+    fn with_batch(
+        slice_size: usize,
+        input_slices: usize,
+        exponents: Vec<u32>,
+        threads: usize,
+        batch_bytes: usize,
+    ) -> Self {
         let coefficients = Coefficients::Powers {
             constant_logs: input_constant_logs(input_slices),
             exponents,
         };
-        Self(Engine::new(slice_size, coefficients, threads))
+        Self(Engine::new(slice_size, coefficients, threads, batch_bytes))
     }
 
     /// Adds input slice number `index` (global, in Main file order). `data` may be
@@ -473,7 +578,15 @@ impl RecoveryEncoder {
             Coefficients::Powers { exponents, .. } => exponents.clone(),
             Coefficients::Matrix { .. } => Vec::new(),
         };
-        exponents.into_iter().zip(self.0.finish()).collect()
+        exponents
+            .into_iter()
+            .zip(self.0.finish().into_vecs())
+            .collect()
+    }
+
+    /// The recovery slices, in the order of the exponents, without a second copy.
+    pub(crate) fn into_outputs(self) -> Outputs {
+        self.0.finish()
     }
 }
 
@@ -483,15 +596,17 @@ impl RecoveryEncoder {
 pub(crate) struct SliceCombiner(Engine);
 
 impl SliceCombiner {
-    /// `rows[i]` holds the factors of input `i` in each of the `outputs` outputs.
+    /// Combines `range` bytes of every slice, at most `plan.range`. `rows[i]` holds
+    /// the factors of input `i` in each of the `outputs` outputs.
     pub(crate) fn new(
-        slice_size: usize,
+        plan: MemoryPlan,
+        range: usize,
         rows: Vec<Vec<u16>>,
         outputs: usize,
         threads: usize,
     ) -> Self {
         let coefficients = Coefficients::Matrix { rows, outputs };
-        Self(Engine::new(slice_size, coefficients, threads))
+        Self(Engine::new(range, coefficients, threads, plan.batch_bytes))
     }
 
     /// Adds input `index`; shorter data counts as zero-padded.
@@ -500,7 +615,7 @@ impl SliceCombiner {
     }
 
     /// Returns every output.
-    pub(crate) fn finish(self) -> Vec<Vec<u8>> {
+    pub(crate) fn finish(self) -> Outputs {
         self.0.finish()
     }
 }
@@ -590,11 +705,54 @@ mod tests {
 
     #[test]
     fn pass_lengths() {
-        assert_eq!(pass_len(1000, 10, 10_000), 1000);
-        assert_eq!(pass_len(1000, 0, 0), 1000);
-        assert_eq!(pass_len(100_000, 10, 500_000), 49_920);
-        assert_eq!(pass_len(100_000, 10, 1), 256);
-        assert_eq!(pass_len(300, 10, 2_600), 256);
+        let range =
+            |slice, inputs, outputs, budget| MemoryPlan::new(slice, inputs, outputs, budget).range;
+        // 10 outputs and 2 x 10 buffered inputs.
+        assert_eq!(range(1000, 100, 10, 30_000), 1000);
+        assert_eq!(range(1000, 100, 10, 29_999), 768);
+        assert_eq!(range(1000, 100, 0, 0), 1000);
+        assert_eq!(range(100_000, 100, 10, 1), 256);
+        assert_eq!(range(300, 100, 10, 1), 256);
+        assert_eq!(range(100, 100, 10, 1), 100);
+        // Few inputs: outputs take at most three quarters.
+        assert_eq!(range(100_000, 1, 100, 1_000_000), 7424);
+    }
+
+    /// Outputs and input buffers stay within the limit, whatever the slice size.
+    #[test]
+    fn plans_fit_in_the_budget() {
+        for slice in [4096usize, 1 << 20, 39 << 20] {
+            for outputs in [1usize, 12, 301, 5000] {
+                for budget in [64u64 << 20, 1 << 30, 8 << 30] {
+                    let plan = MemoryPlan::new(slice, 2000, outputs, budget);
+                    let coefficients = Coefficients::Matrix {
+                        rows: vec![Vec::new(); 2000],
+                        outputs: 0,
+                    };
+                    let least = min_batch(coefficients.inputs(), outputs);
+                    let batch = (plan.batch_bytes / plan.range).clamp(least, MAX_BATCH);
+                    let used = plan.range as u64 * (outputs + 2 * batch) as u64;
+                    assert!(used <= budget, "{slice} {outputs} {budget}: {used}");
+                    assert!(plan.range == slice || batch >= least);
+                }
+            }
+        }
+    }
+
+    /// Outputs can be read in any order, across the groups converted together.
+    #[test]
+    fn outputs_in_any_order() {
+        let slice = 3 << 20;
+        let mut enc = RecoveryEncoder::with_threads(slice - 2, 1, (0..7).collect(), 2);
+        let data = pseudo_random(slice, 3);
+        enc.add_input_slice(0, &data);
+        let mut outputs = enc.into_outputs();
+        let ascending: Vec<Vec<u8>> = (0..7).map(|i| outputs.get(i).to_vec()).collect();
+        assert_eq!(ascending[0], data[..slice - 2]);
+        for i in [6, 0, 3, 2, 5, 1, 4] {
+            assert!(outputs.get(i) == ascending[i], "output {i}");
+        }
+        assert!(outputs.get(7).is_empty());
     }
 
     #[test]

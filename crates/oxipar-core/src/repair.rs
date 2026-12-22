@@ -20,7 +20,7 @@
 //!    and the new files moved into place. A failure before that point leaves every
 //!    file of the set untouched.
 //!
-//! Memory use is about `2 * m * slice_size` bytes. With a lower memory limit, the
+//! Memory use is about `2 * m * slice_size` bytes, plus input buffers. With a lower memory limit, the
 //! slices are processed in several passes over byte ranges, as par2cmdline does.
 
 use std::collections::{HashMap, HashSet};
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
 
-use crate::encoder::{RecoveryEncoder, SliceCombiner, WORDS, kernel};
+use crate::encoder::{MemoryPlan, RecoveryEncoder, SliceCombiner, WORDS, kernel};
 use crate::gf16::{input_constant_logs, inv, mul_add_words, recovery_factor, scale_words};
 use crate::hash::{FileId, Md5Hash};
 use crate::set::{LoadResult, RecoverySet};
@@ -42,9 +42,9 @@ use crate::verify::{FileStatus, Outcome, VerifyReport, read_full};
 pub struct RepairOptions {
     /// Threads for the computation. Defaults to one per physical core.
     pub threads: Option<usize>,
-    /// Bytes of memory for the recomputed slices. When they do not fit, they are
-    /// computed in several passes, each for a part of every slice. Defaults to
-    /// [`crate::cpus::default_memory_limit`].
+    /// Bytes of memory for the recomputed slices and the input buffers. When the
+    /// slices do not fit, they are computed in several passes, each for a part of every
+    /// slice. Defaults to [`crate::cpus::default_memory_limit`].
     pub memory_limit: Option<u64>,
     /// Replace damaged files without keeping a backup (par2cmdline's `-i`). The
     /// repaired file is still written to a temporary file first.
@@ -450,12 +450,19 @@ impl Rebuild<'_> {
         let mut reader = Files::new(false);
         let m = self.missing.len();
         // S and the rebuilt slices are in memory at the same time.
-        let range = crate::encoder::pass_len(slice_len, 2 * m, self.memory_limit);
+        let memory = MemoryPlan::new(
+            slice_len,
+            self.report.slices.len(),
+            2 * m,
+            self.memory_limit,
+        );
+        let range = memory.range;
         let mut start = 0;
         loop {
             let end = (start + range).min(slice_len);
             let mut encoder = solution.map(|s| {
-                RecoveryEncoder::with_threads(
+                RecoveryEncoder::planned(
+                    memory,
                     end - start,
                     self.report.slices.len(),
                     s.exponents.clone(),
@@ -490,7 +497,14 @@ impl Rebuild<'_> {
                 }
             }
             if let (Some(encoder), Some(solution)) = (encoder, solution) {
-                self.solve_range(encoder, solution, start, end, &mut reader, &mut writer)?;
+                self.solve_range(
+                    encoder,
+                    solution,
+                    memory,
+                    start..end,
+                    &mut reader,
+                    &mut writer,
+                )?;
             }
             start = end;
             if start >= slice_len || solution.is_none() {
@@ -506,39 +520,48 @@ impl Rebuild<'_> {
         (g - first) as u64 * self.slice_size
     }
 
-    /// Finishes `S` for bytes `start..end`, applies the inverse matrix and writes
-    /// those bytes of every missing slice.
+    /// Finishes `S` for the bytes `range`, applies the inverse matrix and writes those
+    /// bytes of every missing slice.
     fn solve_range(
         &self,
         encoder: RecoveryEncoder,
         solution: &Solution,
-        start: usize,
-        end: usize,
+        memory: MemoryPlan,
+        range: std::ops::Range<usize>,
         reader: &mut Files,
         writer: &mut Files,
     ) -> Result<(), RepairError> {
         let m = self.missing.len();
+        let std::ops::Range { start, end } = range;
         let len = end - start;
-        let mut combiner =
-            SliceCombiner::new(len, transpose(&solution.inverse, m), m, self.threads);
-        for (k, (e, mut sum)) in encoder.finish().into_iter().enumerate() {
-            let loc = self.set.recovery_slices[&e];
+        let mut combiner = SliceCombiner::new(
+            memory,
+            len,
+            transpose(&solution.inverse, m),
+            m,
+            self.threads,
+        );
+        let mut sums = encoder.into_outputs();
+        for (k, e) in solution.exponents.iter().enumerate() {
+            let loc = self.set.recovery_slices[e];
             let path = PathBuf::from(self.loaded.source_name(loc.source));
-            let data = reader.read(&path, loc.slice.data_offset + start as u64, len)?;
-            for (s, d) in sum.iter_mut().zip(&data) {
-                *s ^= d;
+            let mut data = reader.read(&path, loc.slice.data_offset + start as u64, len)?;
+            for (d, s) in data.iter_mut().zip(sums.get(k)) {
+                *d ^= s;
             }
-            combiner.add_input_slice(k, &sum);
+            combiner.add_input_slice(k, &data);
         }
-        for (row, data) in combiner.finish().into_iter().enumerate() {
-            let g = self.missing[solution.columns[row]];
+        drop(sums);
+        let mut rebuilt = combiner.finish();
+        for (row, &column) in solution.columns.iter().enumerate() {
+            let g = self.missing[column];
             let Some(r) = self.owner[g] else {
                 return Err(RepairError::ReportMismatch);
             };
             let n = self.slice_data_len[g].min(end).saturating_sub(start);
             if n > 0 {
                 let offset = self.slice_offset(g, r) + start as u64;
-                writer.write(&self.temps[r], offset, &data[..n])?;
+                writer.write(&self.temps[r], offset, &rebuilt.get(row)[..n])?;
             }
         }
         Ok(())

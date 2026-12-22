@@ -16,10 +16,31 @@ pub fn default_threads() -> usize {
     physical_cores().map_or(logical, |p| p.clamp(1, logical))
 }
 
-/// Memory limit used when none is given: half of the physical memory, as
-/// par2cmdline does, or 1 GiB when the amount is unknown.
+/// The most memory used when no limit is given. More only saves passes over the
+/// input, which makes little difference (see `docs/performance.md`).
+const DEFAULT_LIMIT_CAP: u64 = 1 << 30;
+
+/// Memory limit used when none is given: 1 GiB, or less on a machine short of memory
+/// (half of the memory available on Linux, an eighth of the physical memory
+/// elsewhere). Taking more can push the system into swap, which costs far more time
+/// than the extra passes over the input.
 pub fn default_memory_limit() -> u64 {
-    physical_memory().map_or(1 << 30, |m| m / 2)
+    let share = available_memory().map(|m| m / 2);
+    let share = share.or_else(|| physical_memory().map(|m| m / 8));
+    share.map_or(DEFAULT_LIMIT_CAP, |m| m.min(DEFAULT_LIMIT_CAP))
+}
+
+/// Memory that can be used without swapping, where the system reports it (Linux).
+fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        meminfo_field(&info, "MemAvailable:")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Total physical memory in bytes, when the operating system reports it cheaply.
@@ -27,7 +48,7 @@ pub fn physical_memory() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-        memory_from_meminfo(&info)
+        meminfo_field(&info, "MemTotal:")
     }
     #[cfg(target_os = "macos")]
     {
@@ -43,10 +64,10 @@ pub fn physical_memory() -> Option<u64> {
     }
 }
 
-/// Reads `MemTotal` (in KiB) from `/proc/meminfo` text.
+/// Reads a field given in KiB, such as `MemTotal:`, from `/proc/meminfo` text.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn memory_from_meminfo(info: &str) -> Option<u64> {
-    let line = info.lines().find(|l| l.starts_with("MemTotal:"))?;
+fn meminfo_field(info: &str, name: &str) -> Option<u64> {
+    let line = info.lines().find(|l| l.starts_with(name))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     kib.checked_mul(1024)
 }
@@ -114,10 +135,12 @@ mod tests {
 
     #[test]
     fn reads_meminfo() {
-        let info = "MemTotal:       16314716 kB\nMemFree:         1234 kB\n";
-        assert_eq!(memory_from_meminfo(info), Some(16_314_716 * 1024));
-        assert_eq!(memory_from_meminfo("MemFree: 1 kB\n"), None);
-        assert!(default_memory_limit() >= 1 << 20);
+        let info = "MemTotal:       16314716 kB\nMemAvailable:         1234 kB\n";
+        assert_eq!(meminfo_field(info, "MemTotal:"), Some(16_314_716 * 1024));
+        assert_eq!(meminfo_field(info, "MemAvailable:"), Some(1234 * 1024));
+        assert_eq!(meminfo_field("MemFree: 1 kB\n", "MemTotal:"), None);
+        let limit = default_memory_limit();
+        assert!((1 << 20..=DEFAULT_LIMIT_CAP).contains(&limit));
     }
 
     #[test]

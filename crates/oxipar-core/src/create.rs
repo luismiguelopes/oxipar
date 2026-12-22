@@ -13,13 +13,13 @@ use crate::body::SliceChecksum;
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
 use md5::{Digest, Md5};
 
-use crate::encoder::{RecoveryEncoder, pass_len};
+use crate::encoder::{MemoryPlan, Outputs, RecoveryEncoder};
 use crate::hash::{FileId, Md5Hash, RecoverySetId, md5};
 use crate::hashing::{FileHashes, MD5_16K_LEN, SliceHasherPool, WholeFilePool};
 use crate::packet::{HEADER_LEN, PacketType, encode_packet};
 use crate::recovery::{
     PlanError, VolumePlan, VolumeScheme, plan_volumes, shift_plans, slices_for_percent,
-    volume_file_names, write_volume, write_volume_with,
+    volume_file_names, write_volume_with,
 };
 use crate::volume::split_par2_name;
 
@@ -449,7 +449,8 @@ pub struct CreateOptions {
     /// Exponent of the first recovery slice (par2cmdline's `-f`). Lets a later set
     /// of volumes add new recovery slices to an existing set.
     pub first_exponent: u32,
-    /// Bytes of memory for the recovery data. When all of it does not fit, it is
+    /// Bytes of memory for the recovery data and the encoder's input buffers (reading
+    /// and hashing need a few slices more). When the recovery data does not fit, it is
     /// computed in several passes over the input files, each for a part of every
     /// slice. Defaults to [`crate::cpus::default_memory_limit`].
     pub memory_limit: Option<u64>,
@@ -656,9 +657,16 @@ pub fn create_set(
         .memory_limit
         .unwrap_or_else(crate::cpus::default_memory_limit);
     // The first `range` bytes of every recovery slice are computed during this pass.
-    let range = pass_len(slice_len, recovery_count as usize, budget);
+    let memory = MemoryPlan::new(
+        slice_len,
+        input_slices as usize,
+        recovery_count as usize,
+        budget,
+    );
+    let range = memory.range;
     let mut encoder = (recovery_count > 0).then(|| {
-        RecoveryEncoder::with_threads(
+        RecoveryEncoder::planned(
+            memory,
             range,
             input_slices as usize,
             (first_exponent..first_exponent + recovery_count).collect(),
@@ -669,8 +677,10 @@ pub fn create_set(
     // this thread reads and feeds the encoder. The whole-file MD5 of one file is
     // sequential, but files are spread over several workers.
     let hash_threads = threads.clamp(1, 4);
-    let mut slice_hasher = SliceHasherPool::new(slice_size, hash_threads);
-    let whole_pool = WholeFilePool::new(hash_threads, (64 << 20) / slice_len.max(1));
+    // At most about 64 MiB of slices wait in each queue.
+    let queue = (64 << 20) / slice_len.max(1);
+    let mut slice_hasher = SliceHasherPool::new(slice_size, hash_threads, queue);
+    let whole_pool = WholeFilePool::new(hash_threads, queue);
     let mut slice_ranges = Vec::with_capacity(planned.len());
     let mut next_slice = 0usize;
     let mut buf = vec![0u8; slice_len];
@@ -749,12 +759,12 @@ pub fn create_set(
             .map_or_else(PathBuf::new, |p| p.path.to_path_buf());
         return Err(CreateError::InputChanged(path));
     }
-    let recovery = encoder.map(RecoveryEncoder::finish).unwrap_or_default();
+    let recovery = encoder.map(RecoveryEncoder::into_outputs);
 
     // 4. Write everything, removing partial output on failure.
     let mut written: Vec<PathBuf> = Vec::new();
     let result = if range == slice_len {
-        write_outputs(&set, output, &volume_paths, &plans, &recovery, &mut written)
+        write_outputs(&set, output, &volume_paths, &plans, recovery, &mut written)
     } else {
         let layout = Layout {
             set: &set,
@@ -763,8 +773,9 @@ pub fn create_set(
             planned: &planned,
             slice_len,
             input_slices: input_slices as usize,
+            memory,
         };
-        write_in_passes(&layout, output, recovery, range, threads, &mut written)
+        write_in_passes(&layout, output, recovery, threads, &mut written)
     };
     if let Err(e) = result {
         for path in &written {
@@ -786,21 +797,23 @@ fn write_outputs(
     output: &Path,
     volume_paths: &[PathBuf],
     plans: &[VolumePlan],
-    recovery: &[(u32, Vec<u8>)],
+    mut recovery: Option<Outputs>,
     written: &mut Vec<PathBuf>,
 ) -> Result<(), CreateError> {
     write_new_file(output, written, |w| set.write_index(w))?;
     let base = plans.first().map_or(0, |p| p.first) as usize;
     for (path, plan) in volume_paths.iter().zip(plans) {
         let start = plan.first as usize - base;
-        let range = start..start + plan.count as usize;
-        let slices: Vec<(u32, &[u8])> = recovery
-            .get(range)
-            .unwrap_or_default()
-            .iter()
-            .map(|(e, data)| (*e, data.as_slice()))
-            .collect();
-        write_new_file(path, written, |w| write_volume(w, set, &slices))?;
+        let exponents: Vec<u32> = (plan.first..plan.first + plan.count).collect();
+        write_new_file(path, written, |w| {
+            write_volume_with(w, set, &exponents, |j, buf| {
+                buf.clear();
+                if let Some(outputs) = &mut recovery {
+                    buf.extend_from_slice(outputs.get(start + j));
+                }
+            })
+            .map(|_| ())
+        })?;
     }
     Ok(())
 }
@@ -814,6 +827,7 @@ struct Layout<'a> {
     planned: &'a [Planned<'a>],
     slice_len: usize,
     input_slices: usize,
+    memory: MemoryPlan,
 }
 
 /// Writes the index and the volumes when the recovery data is computed in passes.
@@ -826,16 +840,17 @@ struct Layout<'a> {
 fn write_in_passes(
     layout: &Layout<'_>,
     output: &Path,
-    first: Vec<(u32, Vec<u8>)>,
-    range: usize,
+    mut first: Option<Outputs>,
     threads: usize,
     written: &mut Vec<PathBuf>,
 ) -> Result<(), CreateError> {
     let set = layout.set;
     let slice_len = layout.slice_len;
+    let range = layout.memory.range;
     write_new_file(output, written, |w| set.write_index(w))?;
     // Where each recovery packet is: volume index and offset.
-    let mut places: Vec<(usize, u64)> = vec![(0, 0); first.len()];
+    let mut places: Vec<(usize, u64)> = Vec::new();
+    let mut hashers: Vec<Md5> = Vec::new();
     let base = layout.plans.first().map_or(0, |p| p.first);
     for (v, (path, plan)) in layout.volume_paths.iter().zip(layout.plans).enumerate() {
         let start = (plan.first - base) as usize;
@@ -844,29 +859,24 @@ fn write_in_passes(
         write_new_file(path, written, |w| {
             offsets = write_volume_with(w, set, &exponents, |j, buf| {
                 buf.clear();
-                if let Some((_, data)) = first.get(start + j) {
-                    buf.extend_from_slice(data);
+                if let Some(outputs) = &mut first {
+                    buf.extend_from_slice(outputs.get(start + j));
                 }
+                let mut h = Md5::new();
+                h.update(set.set_id.as_bytes());
+                h.update(PacketType::RecvSlic.to_bytes());
+                h.update(exponents[j].to_le_bytes());
+                h.update(&buf);
+                hashers.push(h);
                 buf.resize(slice_len, 0);
             })?;
             Ok(())
         })?;
-        for (j, offset) in offsets.into_iter().enumerate() {
-            places[start + j] = (v, offset);
-        }
+        places.extend(offsets.into_iter().map(|offset| (v, offset)));
     }
-    let mut hashers: Vec<Md5> = first
-        .iter()
-        .map(|(e, data)| {
-            let mut h = Md5::new();
-            h.update(set.set_id.as_bytes());
-            h.update(PacketType::RecvSlic.to_bytes());
-            h.update(e.to_le_bytes());
-            h.update(data);
-            h
-        })
+    let exponents: Vec<u32> = (layout.plans.iter())
+        .flat_map(|p| p.first..p.first + p.count)
         .collect();
-    let exponents: Vec<u32> = first.iter().map(|(e, _)| *e).collect();
     drop(first);
 
     let io_err = |p: &Path, e| CreateError::Io(crate::Error::io(&p.display().to_string(), e));
@@ -886,7 +896,8 @@ fn write_in_passes(
     let mut start = range;
     while start < slice_len {
         let end = (start + range).min(slice_len);
-        let mut encoder = RecoveryEncoder::with_threads(
+        let mut encoder = RecoveryEncoder::planned(
+            layout.memory,
             end - start,
             layout.input_slices,
             exponents.clone(),
@@ -907,14 +918,15 @@ fn write_in_passes(
                 index += 1;
             }
         }
-        for (j, (_, data)) in encoder.finish().into_iter().enumerate() {
-            let (v, offset) = places[j];
+        let mut outputs = encoder.into_outputs();
+        for (j, &(v, offset)) in places.iter().enumerate() {
+            let data = outputs.get(j);
             let path = &layout.volume_paths[v];
             volumes[v]
                 .seek(SeekFrom::Start(offset + data_at + start as u64))
-                .and_then(|_| volumes[v].write_all(&data))
+                .and_then(|_| volumes[v].write_all(data))
                 .map_err(|err| io_err(path, err))?;
-            hashers[j].update(&data);
+            hashers[j].update(data);
         }
         start = end;
     }

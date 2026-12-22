@@ -7,6 +7,19 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Fixed
+
+- Creating or repairing large sets could push the machine into swap and take several
+  times longer than it should. The default memory limit is now 1 GiB, or less on
+  machines short of memory, instead of half of the physical memory.
+- `-m` is now respected: `create` used about twice the limit, and the input buffers
+  were not counted.
+- Sets with large slices (tens of megabytes) are encoded faster: input slices are
+  always processed in batches large enough to make up for going through the recovery
+  data in memory.
+- `RecoveryEncoder` users: input buffers can now exceed 32 MiB for slices over 2 MiB.
+- A memory limit of a few bytes with slices smaller than 256 bytes no longer panics.
+
 ## [0.1.0] - 2026-12-21
 
 First release.
