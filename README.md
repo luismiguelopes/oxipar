@@ -10,13 +10,12 @@ Other Rust crates can verify and repair PAR2 sets; oxipar also creates them.
 
 ## Status
 
-**Creation, verification and repair are complete.** The first release, 0.1.0, is
-out (see [CHANGELOG.md](https://github.com/luismiguelopes/oxipar/blob/main/CHANGELOG.md)).
-`oxipar create` writes
-the index `.par2` and the recovery volumes. par2cmdline verifies and repairs with
-them, and for the same input and options the files are byte-identical to
-par2cmdline's (except for the Creator packet). Creation is 3-10x faster than
-par2cmdline 2.0.0, on par with par2cmdline-turbo and ParPar.
+**Creation, verification and repair are complete.** Releases are on GitHub, crates.io
+and Homebrew (see [CHANGELOG.md](https://github.com/luismiguelopes/oxipar/blob/main/CHANGELOG.md)).
+`oxipar create` writes the index `.par2` and the recovery volumes. par2cmdline
+verifies and repairs with them, and for the same input and options the files are
+byte-identical to par2cmdline's (except for the Creator packet). Creation is 3-10x
+faster than par2cmdline 2.0.0, on par with par2cmdline-turbo and ParPar.
 
 `oxipar verify` finds slices wherever they are (moved, in another file, in renamed
 copies), reaches the same verdict and exit code as `par2 verify`, and is as fast

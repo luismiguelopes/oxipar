@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use common::{fixture, fixture_bytes, magic_offsets};
 use oxipar_core::{CreateError, CreateOptions, Redundancy, Slicing, VolumeScheme, create_set};
 
+/// The text of the creator packet.
+const CREATOR: &str = concat!("Created by oxipar version ", env!("CARGO_PKG_VERSION"), ".");
+
 /// A fresh, empty directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
 
@@ -67,7 +70,7 @@ fn basic_index_matches_par2cmdline() {
     let cut = creator_offset(&theirs);
     assert_eq!(creator_offset(&ours), cut);
     assert_eq!(ours[..cut], theirs[..cut]);
-    assert!(ours[cut..].ends_with(b"Created by oxipar version 0.1.0."));
+    assert!(ours[cut..].ends_with(CREATOR.as_bytes()));
 }
 
 #[test]
@@ -181,7 +184,7 @@ fn assert_set_matches(dir: &str, name: &str, inputs: &[&str], options: CreateOpt
         for (i, (x, y)) in a.iter().zip(&b).enumerate().take(last) {
             assert!(x == y, "{file_name}: packet {i} differs");
         }
-        assert!(a[last].ends_with(b"Created by oxipar version 0.1.0."));
+        assert!(a[last].ends_with(CREATOR.as_bytes()));
     }
 }
 
