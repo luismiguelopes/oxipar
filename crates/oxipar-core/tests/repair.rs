@@ -430,3 +430,31 @@ fn in_place_repair_keeps_no_backup() {
     assert!(!dir.join("a.bin.1").exists());
     assert_intact(dir);
 }
+
+#[test]
+fn existing_temporary_names_are_left_alone() {
+    let tmp = make_set("temp-names", 4);
+    let dir = tmp.path();
+    let user = dir.join("a.bin.oxipar-tmp");
+    fs::write(&user, b"not ours").unwrap();
+    corrupt(&dir.join("a.bin"), 2000, 10);
+    let before = walk(dir).len();
+
+    // A repair that fails half way: b.bin changes after the verification.
+    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let report = verify(dir, &[]);
+    let b = fs::read(dir.join("b.bin")).unwrap();
+    fs::write(dir.join("b.bin"), b"").unwrap();
+    let set = loaded.primary_set().unwrap();
+    let error = repair_set(&loaded, set, &report, &RepairOptions::default()).unwrap_err();
+    assert!(matches!(error, RepairError::Io { .. }), "{error}");
+    fs::write(dir.join("b.bin"), b).unwrap();
+    assert_eq!(fs::read(&user).unwrap(), b"not ours");
+    assert_eq!(walk(dir).len(), before, "temporary files left over");
+
+    // One that works.
+    repair(dir, &[]).unwrap();
+    assert_eq!(fs::read(&user).unwrap(), b"not ours");
+    fs::remove_file(&user).unwrap();
+    assert_intact(dir);
+}

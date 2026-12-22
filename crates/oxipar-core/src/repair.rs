@@ -18,7 +18,8 @@
 //!    and checked against its MD5. Only when all of them are correct are the damaged
 //!    originals renamed to `name.1` (or the next free number, as par2cmdline does)
 //!    and the new files moved into place. A failure before that point leaves every
-//!    file of the set untouched.
+//!    file of the set untouched. If one of the renames fails, the files already in
+//!    place stay, and the others go back to where they were.
 //!
 //! Memory use is about `2 * m * slice_size` bytes, plus input buffers. With a lower memory limit, the
 //! slices are processed in several passes over byte ranges, as par2cmdline does.
@@ -315,7 +316,6 @@ pub fn repair_set(
         .unwrap_or_default();
 
     // Write every rebuilt file to a temporary file and check it.
-    let temps: Vec<PathBuf> = rebuild.iter().map(|t| temp_path(&paths[t])).collect();
     let mut owner: Vec<Option<usize>> = vec![None; report.slices.len()];
     for (r, &t) in rebuild.iter().enumerate() {
         let first = first_slice[t].unwrap_or_default();
@@ -324,34 +324,42 @@ pub fn repair_set(
             *slot = Some(r);
         }
     }
-    let job = Rebuild {
-        loaded,
-        set,
-        report,
-        slice_size,
-        slice_data_len: &slice_data_len,
-        first_slice: &first_slice,
-        rebuild: &rebuild,
-        temps: &temps,
-        owner: &owner,
-        missing: &missing,
-        threads,
-        memory_limit: options
-            .memory_limit
-            .unwrap_or_else(crate::cpus::default_memory_limit),
-    };
-    let result = job.run(solution.as_ref()).and_then(|()| {
+    // Temporary names must not be the name of a file that is about to be moved in.
+    let taken: HashSet<&Path> = paths.values().map(PathBuf::as_path).collect();
+    let mut temps: Vec<PathBuf> = Vec::with_capacity(rebuild.len());
+    let result = (|| {
+        for &t in &rebuild {
+            let (temp, file) = create_temp(&paths[&t], &taken)?;
+            temps.push(temp.clone());
+            file.set_len(report.files[t].length)
+                .map_err(|error| RepairError::Io { path: temp, error })?;
+        }
+        let job = Rebuild {
+            loaded,
+            set,
+            report,
+            slice_size,
+            slice_data_len: &slice_data_len,
+            first_slice: &first_slice,
+            rebuild: &rebuild,
+            temps: &temps,
+            owner: &owner,
+            missing: &missing,
+            threads,
+            memory_limit: options
+                .memory_limit
+                .unwrap_or_else(crate::cpus::default_memory_limit),
+        };
+        job.run(solution.as_ref())?;
         for (&t, temp) in rebuild.iter().zip(&temps) {
-            let file = &report.files[t];
-            let md5 = file_md5(temp)?;
-            if Some(md5) != md5_of[t] {
+            if Some(file_md5(temp)?) != md5_of[t] {
                 return Err(RepairError::Mismatch {
-                    name: file.name.clone(),
+                    name: report.files[t].name.clone(),
                 });
             }
         }
         Ok(())
-    });
+    })();
     if let Err(e) = result {
         for temp in &temps {
             let _ = fs::remove_file(temp);
@@ -359,53 +367,155 @@ pub fn repair_set(
         return Err(e);
     }
 
-    // Commit: move the renamed copies next to their targets, back up what is in the
-    // way, then move everything into place.
-    let commit = |path: &Path, error: io::Error| RepairError::Commit {
-        path: path.to_path_buf(),
-        error,
-    };
-    let mut staged: HashMap<usize, PathBuf> = rebuild
+    let mut built: HashMap<usize, PathBuf> = rebuild.iter().copied().zip(temps).collect();
+    let mut moves: Vec<Move> = todo
         .iter()
-        .zip(&temps)
-        .map(|(&t, temp)| (t, temp.clone()))
+        .map(|t| Move {
+            path: paths[t].clone(),
+            from: renames.get(t).cloned(),
+            temp: built.remove(t),
+            backup: None,
+            placed: false,
+        })
         .collect();
-    for &t in &todo {
-        if let Some(from) = renames.get(&t) {
-            let temp = temp_path(&paths[&t]);
-            make_parent(&temp).map_err(|e| commit(&temp, e))?;
-            fs::rename(from, &temp).map_err(|e| commit(from, e))?;
-            staged.insert(t, temp);
-        }
-    }
-    let mut files = Vec::new();
-    for &t in &todo {
-        let path = &paths[&t];
-        let backup = if !options.in_place && fs::symlink_metadata(path).is_ok() {
-            let backup = backup_path(path);
-            fs::rename(path, &backup).map_err(|e| commit(path, e))?;
-            Some(backup)
-        } else {
-            None
-        };
-        let temp = &staged[&t];
-        fs::rename(temp, path).map_err(|e| commit(path, e))?;
-        files.push(RepairedFile {
+    commit(&mut moves, &taken, options.in_place, &mut |from, to| {
+        fs::rename(from, to)
+    })?;
+    let files = todo
+        .iter()
+        .zip(moves)
+        .map(|(&t, done)| RepairedFile {
             file_id: report.files[t].file_id,
             name: report.files[t].name.clone(),
-            path: path.clone(),
-            action: match renames.get(&t) {
-                Some(from) => RepairAction::Renamed { from: from.clone() },
+            path: done.path,
+            action: match done.from {
+                Some(from) => RepairAction::Renamed { from },
                 None => RepairAction::Rebuilt,
             },
-            backup,
-        });
-    }
+            backup: done.backup,
+        })
+        .collect();
     Ok(RepairReport {
         recovery_slices_used: used_exponents,
         slices_recomputed: missing.len() as u64,
         files,
     })
+}
+
+/// One file to move into place.
+#[derive(Debug)]
+struct Move {
+    /// Where the file belongs.
+    path: PathBuf,
+    /// Where its content is now, for a renamed file. `None` for a rebuilt one.
+    from: Option<PathBuf>,
+    /// The temporary file holding the content, once it is there.
+    temp: Option<PathBuf>,
+    /// Where the damaged file was moved to.
+    backup: Option<PathBuf>,
+    /// Whether the content is at `path`.
+    placed: bool,
+}
+
+/// Renames a file. A parameter of [`commit`], so tests can make any rename fail.
+type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>;
+
+/// Moves every file into place. If a rename fails, the files already in place stay,
+/// and the others go back to where they were.
+fn commit(
+    moves: &mut [Move],
+    taken: &HashSet<&Path>,
+    in_place: bool,
+    rename: Rename<'_>,
+) -> Result<(), RepairError> {
+    let Err((path, error)) = try_commit(moves, taken, in_place, rename) else {
+        return Ok(());
+    };
+    let stranded = roll_back(moves, rename);
+    let error = if stranded.is_empty() {
+        error
+    } else {
+        let list: Vec<String> = stranded.iter().map(|p| p.display().to_string()).collect();
+        let note = format!("{error}; intact data was left in {}", list.join(", "));
+        io::Error::new(error.kind(), note)
+    };
+    Err(RepairError::Commit { path, error })
+}
+
+/// The renames of [`commit`]. On failure, returns the path that could not be moved.
+fn try_commit(
+    moves: &mut [Move],
+    taken: &HashSet<&Path>,
+    in_place: bool,
+    rename: Rename<'_>,
+) -> Result<(), (PathBuf, io::Error)> {
+    // Renamed files first leave their old places, which other files may need.
+    for m in moves.iter_mut() {
+        let Some(from) = &m.from else { continue };
+        let (temp, _) = create_temp(&m.path, taken).map_err(|e| match e {
+            RepairError::Io { path, error } => (path, error),
+            other => (m.path.clone(), io::Error::other(other)),
+        })?;
+        // The rename replaces the empty file that reserved the name.
+        if let Err(e) = rename(from, &temp) {
+            let _ = fs::remove_file(&temp);
+            return Err((from.clone(), e));
+        }
+        m.temp = Some(temp);
+    }
+    for m in moves.iter_mut() {
+        let Some(temp) = &m.temp else { continue };
+        if !in_place && exists(&m.path) {
+            let backup = backup_path(&m.path);
+            rename(&m.path, &backup).map_err(|e| (m.path.clone(), e))?;
+            m.backup = Some(backup);
+        }
+        rename(temp, &m.path).map_err(|e| (m.path.clone(), e))?;
+        m.placed = true;
+    }
+    Ok(())
+}
+
+/// Undoes the moves that were not completed. Returns the temporary files that hold
+/// the content of a renamed file and could not be moved back.
+fn roll_back(moves: &mut [Move], rename: Rename<'_>) -> Vec<PathBuf> {
+    let mut stranded = Vec::new();
+    for m in moves.iter_mut().filter(|m| !m.placed) {
+        if let Some(backup) = m.backup.take() {
+            if exists(&m.path) || rename(&backup, &m.path).is_err() {
+                stranded.push(backup);
+            }
+        }
+    }
+    let mut queue: Vec<usize> = (0..moves.len()).filter(|&i| !moves[i].placed).collect();
+    while let Some(i) = queue.pop() {
+        let Some(temp) = moves[i].temp.clone() else {
+            continue;
+        };
+        let Some(from) = moves[i].from.clone() else {
+            let _ = fs::remove_file(&temp); // rebuilt: can be computed again
+            continue;
+        };
+        // A file already in place may be where this one came from (swapped files):
+        // it has to go back too.
+        if let Some(p) = moves.iter().position(|m| m.placed && m.path == from) {
+            if let Some(aside) = moves[p].temp.clone() {
+                if !exists(&aside) && rename(&from, &aside).is_ok() {
+                    moves[p].placed = false;
+                    queue.push(p);
+                }
+            }
+        }
+        if exists(&from) || rename(&temp, &from).is_err() {
+            stranded.push(temp);
+        }
+    }
+    stranded
+}
+
+/// Whether anything is at `path`, even a broken symbolic link.
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 /// Everything needed to write the rebuilt files.
@@ -437,16 +547,6 @@ impl Rebuild<'_> {
     fn run(&self, solution: Option<&Solution>) -> Result<(), RepairError> {
         let slice_len = self.slice_size as usize;
         let mut writer = Files::new(true);
-        for (&t, temp) in self.rebuild.iter().zip(self.temps) {
-            let io_error = |error| RepairError::Io {
-                path: temp.clone(),
-                error,
-            };
-            make_parent(temp).map_err(io_error)?;
-            File::create(temp)
-                .and_then(|f| f.set_len(self.report.files[t].length))
-                .map_err(io_error)?;
-        }
         let mut reader = Files::new(false);
         let m = self.missing.len();
         // S and the rebuilt slices are in memory at the same time.
@@ -681,16 +781,31 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The temporary file a repaired file is written to.
-fn temp_path(path: &Path) -> PathBuf {
-    with_suffix(path, ".oxipar-tmp")
+/// Creates an empty temporary file next to `path`, and its directory if needed. An
+/// existing file is never touched: the first free name of `path.oxipar-tmp`,
+/// `path.oxipar-tmp.1`, ... that is not in `taken` is used.
+fn create_temp(path: &Path, taken: &HashSet<&Path>) -> Result<(PathBuf, File), RepairError> {
+    let mut temp = with_suffix(path, ".oxipar-tmp");
+    let mut n = 0u64;
+    let error = loop {
+        if !taken.contains(temp.as_path()) && !exists(&temp) {
+            match make_parent(&temp).and_then(|()| File::create_new(&temp)) {
+                Ok(file) => return Ok((temp, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && exists(&temp) => {}
+                Err(e) => break e,
+            }
+        }
+        n += 1;
+        temp = with_suffix(path, &format!(".oxipar-tmp.{n}"));
+    };
+    Err(RepairError::Io { path: temp, error })
 }
 
 /// The first free `path.N`, N >= 1, as par2cmdline names its backups.
 fn backup_path(path: &Path) -> PathBuf {
     (1u64..)
         .map(|n| with_suffix(path, &format!(".{n}")))
-        .find(|p| fs::symlink_metadata(p).is_err())
+        .find(|p| !exists(p))
         .unwrap_or_else(|| with_suffix(path, ".bak"))
 }
 
@@ -904,6 +1019,102 @@ mod tests {
         let s = solve(&missing, &[0, 65535, 9]).unwrap();
         assert_eq!(s.exponents, [0, 9]);
         assert_eq!(solve(&missing, &[0, 65535]).unwrap_err(), 1);
+    }
+
+    /// Makes every rename of a commit fail in turn. Whatever fails, no content is lost,
+    /// every file is either in place or where it was, and nothing else is left over.
+    #[test]
+    fn failed_renames_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("oxipar-commit-{}", std::process::id()));
+        // a and b are swapped, c is rebuilt, d comes from an extra file, and e is
+        // rebuilt while its old content is that of f, which is missing.
+        let before = [
+            ("a", "B"),
+            ("b", "A"),
+            ("c", "bad c"),
+            ("extra", "D"),
+            ("e", "F"),
+            // Not ours, with the first name a temporary file would get.
+            ("a.oxipar-tmp", "user data"),
+        ];
+        let names = ["a", "b", "c", "d", "e", "f"];
+        for in_place in [false, true] {
+            let mut failures = 0;
+            for fail_at in 0.. {
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).unwrap();
+                for (name, content) in before {
+                    fs::write(dir.join(name), content).unwrap();
+                }
+                let paths: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
+                let taken: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                let from = [Some("b"), Some("a"), None, Some("extra"), None, Some("e")];
+                let mut moves: Vec<Move> = paths
+                    .iter()
+                    .zip(names)
+                    .zip(from)
+                    .map(|((path, name), from)| Move {
+                        path: path.clone(),
+                        from: from.map(|f| dir.join(f)),
+                        temp: from.is_none().then(|| {
+                            let (temp, _) = create_temp(path, &taken).unwrap();
+                            fs::write(&temp, name.to_uppercase()).unwrap();
+                            temp
+                        }),
+                        backup: None,
+                        placed: false,
+                    })
+                    .collect();
+                let mut count = 0;
+                let result = commit(&mut moves, &taken, in_place, &mut |a, b| {
+                    count += 1;
+                    if count == fail_at + 1 {
+                        return Err(io::Error::other("injected"));
+                    }
+                    fs::rename(a, b)
+                });
+                let mut after = HashMap::new();
+                for entry in fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    after.insert(name, fs::read_to_string(entry.path()).unwrap());
+                }
+                let context = format!("in_place {in_place}, rename {fail_at}: {after:?}");
+                assert_eq!(after["a.oxipar-tmp"], "user data", "{context}");
+                if result.is_ok() {
+                    for name in names {
+                        assert_eq!(after[name], name.to_uppercase(), "{context}");
+                    }
+                    assert_eq!(after.contains_key("c.1"), !in_place, "{context}");
+                    assert_eq!(after.len(), 7 + usize::from(!in_place), "{context}");
+                    break;
+                }
+                failures += 1;
+                for content in ["A", "B", "D", "F"] {
+                    assert!(after.values().any(|c| c == content), "{context}");
+                }
+                for (name, content) in &after {
+                    let original = before.contains(&(name.as_str(), content.as_str()));
+                    let placed = names.contains(&name.as_str()) && *content == name.to_uppercase();
+                    let backup = name == "c.1" && content == "bad c" && after["c"] == "C";
+                    assert!(original || placed || backup, "{name}: {context}");
+                }
+            }
+            // Four staged, six placed, and one backup.
+            assert_eq!(failures, 10 + usize::from(!in_place));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporary_names_avoid_files_of_the_set() {
+        let dir = std::env::temp_dir().join(format!("oxipar-temp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let missing = dir.join("f.oxipar-tmp");
+        let taken = HashSet::from([missing.as_path()]);
+        let (temp, _) = create_temp(&dir.join("f"), &taken).unwrap();
+        assert_eq!(temp, dir.join("f.oxipar-tmp.1"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

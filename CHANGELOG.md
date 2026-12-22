@@ -7,6 +7,14 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Fixed
+
+- `repair` destroyed an existing file called `name.oxipar-tmp`. Temporary files now
+  always get a free name, and only files created by the same run are deleted.
+- When a file could not be moved into place at the end of a repair, intact renamed
+  files could be left under a temporary name, which the next repair overwrote. They
+  now go back to where they were.
+
 ## [0.1.1] - 2026-12-22
 
 ### Fixed
