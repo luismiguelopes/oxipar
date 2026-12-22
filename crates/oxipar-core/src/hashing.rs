@@ -277,6 +277,16 @@ impl WholeFilePool {
     }
 }
 
+/// Leaves no thread behind when the work is given up.
+impl Drop for WholeFilePool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// A job for the slice hashing threads: a global slice number and its bytes.
 type SliceJob = (usize, Arc<[u8]>);
 
@@ -292,6 +302,16 @@ pub(crate) struct SliceHasherPool {
     results: mpsc::Receiver<(usize, SliceChecksum)>,
     workers: Vec<thread::JoinHandle<()>>,
     submitted: usize,
+}
+
+/// Leaves no thread behind when the work is given up.
+impl Drop for SliceHasherPool {
+    fn drop(&mut self) {
+        self.jobs = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl SliceHasherPool {

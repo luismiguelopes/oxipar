@@ -35,8 +35,9 @@ use md5::{Digest, Md5};
 use crate::encoder::{MemoryPlan, RecoveryEncoder, SliceCombiner, WORDS, kernel};
 use crate::gf16::{input_constant_logs, inv, mul_add_words, recovery_factor, scale_words};
 use crate::hash::{FileId, Md5Hash};
+use crate::job::{Cancelled, Job, Meter, Stage, is_cancellation, read_full};
 use crate::set::{LoadResult, RecoverySet};
-use crate::verify::{FileStatus, Outcome, VerifyReport, read_full};
+use crate::verify::{FileStatus, Outcome, VerifyReport};
 
 /// How to repair a set.
 #[derive(Debug, Clone, Default)]
@@ -119,6 +120,27 @@ pub enum RepairError {
         #[source]
         error: io::Error,
     },
+    /// The [`Job`] was cancelled before any file of the set was changed.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl From<Cancelled> for RepairError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl RepairError {
+    fn io(path: &Path, error: io::Error) -> Self {
+        if is_cancellation(&error) {
+            return Self::Cancelled;
+        }
+        Self::Io {
+            path: path.to_path_buf(),
+            error,
+        }
+    }
 }
 
 /// How a file was repaired.
@@ -167,12 +189,17 @@ pub struct RepairReport {
 /// hold the recovery slices.
 ///
 /// When every file is complete, nothing is done and an empty report is returned.
+///
+/// Cancelling `job` leaves every file as it was. Once files are being moved into place
+/// ([`Stage::Committing`]) it has no effect, and the repair is finished.
 pub fn repair_set(
     loaded: &LoadResult,
     set: &RecoverySet,
     report: &VerifyReport,
     options: &RepairOptions,
+    job: &Job,
 ) -> Result<RepairReport, RepairError> {
+    job.check()?;
     match report.outcome() {
         Outcome::AllCorrect => return Ok(RepairReport::default()),
         Outcome::InsufficientCriticalData => return Err(RepairError::InsufficientCriticalData),
@@ -304,14 +331,18 @@ pub fn repair_set(
     if !missing.is_empty() {
         let logs = input_constant_logs(report.slices.len());
         let missing_logs: Vec<u16> = missing.iter().map(|&g| logs[g]).collect();
-        solution = Some(
-            solve_fast(&missing_logs, &exponents, threads)
-                .map_or_else(|| solve(&missing_logs, &exponents), Ok)
-                .map_err(|usable| RepairError::Singular {
-                    missing: missing.len() as u64,
-                    usable: usable as u64,
-                })?,
-        );
+        let meter = job.begin(Stage::Solving, solve_steps(missing.len()))?;
+        let mut solved = solve_fast(&missing_logs, &exponents, threads, &meter).ok_or(0);
+        meter.check()?;
+        if solved.is_err() {
+            solved = solve(&missing_logs, &exponents, &meter);
+            meter.check()?;
+        }
+        solution = Some(solved.map_err(|usable| RepairError::Singular {
+            missing: missing.len() as u64,
+            usable: usable as u64,
+        })?);
+        meter.finish()?;
     }
     let used_exponents = solution
         .as_ref()
@@ -337,7 +368,7 @@ pub fn repair_set(
             file.set_len(report.files[t].length)
                 .map_err(|error| RepairError::Io { path: temp, error })?;
         }
-        let job = Rebuild {
+        let rebuilding = Rebuild {
             loaded,
             set,
             report,
@@ -353,22 +384,29 @@ pub fn repair_set(
                 .memory_limit
                 .unwrap_or_else(crate::cpus::default_memory_limit),
         };
-        job.run(solution.as_ref())?;
+        rebuilding.run(solution.as_ref(), job)?;
+        let size = rebuild.iter().map(|&t| report.files[t].length).sum();
+        let meter = job.begin(Stage::Checking, size)?;
         for (&t, temp) in rebuild.iter().zip(&temps) {
-            if Some(file_md5(temp)?) != md5_of[t] {
+            if Some(file_md5(temp, report.files[t].length, &meter)?) != md5_of[t] {
                 return Err(RepairError::Mismatch {
                     name: report.files[t].name.clone(),
                 });
             }
         }
-        Ok(())
+        meter.finish()?;
+        // From here on the job cannot be cancelled.
+        Ok(job.begin(Stage::Committing, todo.len() as u64)?)
     })();
-    if let Err(e) = result {
-        for temp in &temps {
-            let _ = fs::remove_file(temp);
+    let meter = match result {
+        Ok(meter) => meter,
+        Err(e) => {
+            for temp in &temps {
+                let _ = fs::remove_file(temp);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
     let mut built: HashMap<usize, PathBuf> = rebuild.iter().copied().zip(temps).collect();
     let mut moves: Vec<Move> = todo
@@ -381,9 +419,14 @@ pub fn repair_set(
             placed: false,
         })
         .collect();
-    commit(&mut moves, &taken, options.in_place, &mut |from, to| {
-        fs::rename(from, to)
-    })?;
+    commit(
+        &mut moves,
+        &taken,
+        options.in_place,
+        &mut |from, to| fs::rename(from, to),
+        &meter,
+    )?;
+    meter.complete();
     let files = todo
         .iter()
         .zip(moves)
@@ -430,8 +473,9 @@ fn commit(
     taken: &HashSet<&Path>,
     in_place: bool,
     rename: Rename<'_>,
+    meter: &Meter<'_>,
 ) -> Result<(), RepairError> {
-    let Err((path, error)) = try_commit(moves, taken, in_place, rename) else {
+    let Err((path, error)) = try_commit(moves, taken, in_place, rename, meter) else {
         return Ok(());
     };
     let stranded = roll_back(moves, rename);
@@ -451,6 +495,7 @@ fn try_commit(
     taken: &HashSet<&Path>,
     in_place: bool,
     rename: Rename<'_>,
+    meter: &Meter<'_>,
 ) -> Result<(), (PathBuf, io::Error)> {
     // Renamed files first leave their old places, which other files may need.
     for m in moves.iter_mut() {
@@ -475,6 +520,7 @@ fn try_commit(
         }
         rename(temp, &m.path).map_err(|e| (m.path.clone(), e))?;
         m.placed = true;
+        meter.add(1);
     }
     Ok(())
 }
@@ -547,7 +593,7 @@ impl Rebuild<'_> {
     /// the memory limit requires: range `[a, b)` of every missing slice depends only
     /// on range `[a, b)` of the available and recovery slices. The first pass also
     /// copies the available slices.
-    fn run(&self, solution: Option<&Solution>) -> Result<(), RepairError> {
+    fn run(&self, solution: Option<&Solution>, job: &Job) -> Result<(), RepairError> {
         let slice_len = self.slice_size as usize;
         let mut writer = Files::new(true);
         let mut reader = Files::new(false);
@@ -560,6 +606,7 @@ impl Rebuild<'_> {
             self.memory_limit,
         );
         let range = memory.range;
+        let meter = job.begin(Stage::Rebuilding, self.work(solution.is_some(), range))?;
         let mut start = 0;
         loop {
             let end = (start + range).min(slice_len);
@@ -586,10 +633,10 @@ impl Rebuild<'_> {
                 if from == to || (!copy && encoder.is_none()) {
                     continue;
                 }
-                let data = reader.read(source, loc.offset + from as u64, to - from)?;
+                let data = reader.read(source, loc.offset + from as u64, to - from, &meter)?;
                 if let Some(r) = self.owner[g].filter(|_| copy) {
                     let offset = self.slice_offset(g, r);
-                    writer.write(&self.temps[r], offset, &data)?;
+                    writer.write(&self.temps[r], offset, &data, &meter)?;
                 }
                 if let Some(enc) = encoder.as_mut() {
                     let lo = start - from;
@@ -605,8 +652,8 @@ impl Rebuild<'_> {
                     solution,
                     memory,
                     start..end,
-                    &mut reader,
-                    &mut writer,
+                    (&mut reader, &mut writer),
+                    &meter,
                 )?;
             }
             start = end;
@@ -614,7 +661,28 @@ impl Rebuild<'_> {
                 break;
             }
         }
-        writer.sync()
+        meter.finish()?;
+        let meter = job.begin(Stage::Flushing, self.temps.len() as u64)?;
+        writer.sync(&meter)?;
+        Ok(meter.finish()?)
+    }
+
+    /// Bytes that [`Rebuild::run`] reads and writes.
+    fn work(&self, solving: bool, range: usize) -> u64 {
+        let mut bytes = 0;
+        for (g, loc) in self.report.slices.iter().enumerate() {
+            let len = self.slice_data_len[g];
+            bytes += match (loc, self.owner[g]) {
+                (None, _) => len, // written
+                // Copied in the first pass, and read again in the others.
+                (Some(_), Some(_)) if solving => 2 * len + len.saturating_sub(range),
+                (Some(_), Some(_)) => 2 * len,
+                (Some(_), None) if solving => len,
+                (Some(_), None) => 0,
+            } as u64;
+        }
+        // The recovery slices are read too.
+        bytes + self.missing.len() as u64 * self.slice_size
     }
 
     /// Offset of input slice `g` in the file `rebuild[r]`.
@@ -631,8 +699,8 @@ impl Rebuild<'_> {
         solution: &Solution,
         memory: MemoryPlan,
         range: std::ops::Range<usize>,
-        reader: &mut Files,
-        writer: &mut Files,
+        (reader, writer): (&mut Files, &mut Files),
+        meter: &Meter<'_>,
     ) -> Result<(), RepairError> {
         let m = self.missing.len();
         let std::ops::Range { start, end } = range;
@@ -648,7 +716,7 @@ impl Rebuild<'_> {
         for (k, e) in solution.exponents.iter().enumerate() {
             let loc = self.set.recovery_slices[e];
             let path = self.loaded.source_path(loc.source);
-            let mut data = reader.read(&path, loc.slice.data_offset + start as u64, len)?;
+            let mut data = reader.read(&path, loc.slice.data_offset + start as u64, len, meter)?;
             for (d, s) in data.iter_mut().zip(sums.get(k)) {
                 *d ^= s;
             }
@@ -664,7 +732,7 @@ impl Rebuild<'_> {
             let n = self.slice_data_len[g].min(end).saturating_sub(start);
             if n > 0 {
                 let offset = self.slice_offset(g, r) + start as u64;
-                writer.write(&self.temps[r], offset, &rebuilt.get(row)[..n])?;
+                writer.write(&self.temps[r], offset, &rebuilt.get(row)[..n], meter)?;
             }
         }
         Ok(())
@@ -712,15 +780,18 @@ impl Files {
     }
 
     /// Reads exactly `len` bytes at `offset`.
-    fn read(&mut self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, RepairError> {
-        let io_error = |error| RepairError::Io {
-            path: path.to_path_buf(),
-            error,
-        };
+    fn read(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        len: usize,
+        meter: &Meter<'_>,
+    ) -> Result<Vec<u8>, RepairError> {
+        let io_error = |error| RepairError::io(path, error);
         let file = self.get(path).map_err(io_error)?;
         file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
         let mut buf = vec![0u8; len];
-        let n = read_full(file, &mut buf).map_err(io_error)?;
+        let n = read_full(file, &mut buf, &mut meter.share(len as u64)).map_err(io_error)?;
         if n != len {
             return Err(io_error(io::ErrorKind::UnexpectedEof.into()));
         }
@@ -728,40 +799,43 @@ impl Files {
     }
 
     /// Writes `data` at `offset`.
-    fn write(&mut self, path: &Path, offset: u64, data: &[u8]) -> Result<(), RepairError> {
-        let io_error = |error| RepairError::Io {
-            path: path.to_path_buf(),
-            error,
-        };
+    fn write(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        data: &[u8],
+        meter: &Meter<'_>,
+    ) -> Result<(), RepairError> {
+        meter.check()?;
+        let io_error = |error| RepairError::io(path, error);
         let file = self.get(path).map_err(io_error)?;
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.write_all(data))
-            .map_err(io_error)
+            .map_err(io_error)?;
+        meter.add(data.len() as u64);
+        Ok(())
     }
 
     /// Flushes the files still open to disk (the others were closed after writing).
-    fn sync(&mut self) -> Result<(), RepairError> {
+    fn sync(&mut self, meter: &Meter<'_>) -> Result<(), RepairError> {
         for (path, file) in &self.open {
-            file.sync_all().map_err(|error| RepairError::Io {
-                path: path.clone(),
-                error,
-            })?;
+            meter.check()?;
+            file.sync_all().map_err(|e| RepairError::io(path, e))?;
+            meter.add(1);
         }
         Ok(())
     }
 }
 
-/// MD5 of a whole file.
-fn file_md5(path: &Path) -> Result<Md5Hash, RepairError> {
-    let io_error = |error| RepairError::Io {
-        path: path.to_path_buf(),
-        error,
-    };
+/// MD5 of a whole file of `length` bytes.
+fn file_md5(path: &Path, length: u64, meter: &Meter<'_>) -> Result<Md5Hash, RepairError> {
+    let io_error = |error| RepairError::io(path, error);
+    let mut share = meter.share(length);
     let mut file = File::open(path).map_err(io_error)?;
     let mut hasher = Md5::new();
     let mut buf = vec![0u8; 4 << 20];
     loop {
-        let n = read_full(&mut file, &mut buf).map_err(io_error)?;
+        let n = read_full(&mut file, &mut buf, &mut share).map_err(io_error)?;
         if n == 0 {
             break;
         }
@@ -830,14 +904,26 @@ struct Solution {
     columns: Vec<usize>,
 }
 
+/// Work of [`solve_fast`] for `m` missing slices: runs of columns to eliminate.
+fn solve_steps(m: usize) -> u64 {
+    let chunks = (2 * m).div_ceil(WORDS);
+    (0..m).map(|col| (chunks - col / WORDS) as u64).sum()
+}
+
 /// Inverts the matrix `A[k][j] = c_j^e_k` for the first `m` exponents by
-/// Gauss-Jordan elimination on `[A | I]`. `None` if that matrix is singular.
+/// Gauss-Jordan elimination on `[A | I]`. `None` if that matrix is singular, or if the
+/// job is cancelled.
 ///
 /// The augmented matrix is stored chunk-major, like the encoder's data: for each
 /// run of [`WORDS`] columns, that run of every row. Eliminating a column then adds
 /// multiples of one row (the pivot) to all the others, which is exactly what the
 /// encoder kernel computes, with its SIMD and its threads.
-fn solve_fast(missing_logs: &[u16], exponents: &[u32], threads: usize) -> Option<Solution> {
+fn solve_fast(
+    missing_logs: &[u16],
+    exponents: &[u32],
+    threads: usize,
+    meter: &Meter<'_>,
+) -> Option<Solution> {
     let m = missing_logs.len();
     if exponents.len() < m {
         return None;
@@ -856,6 +942,7 @@ fn solve_fast(missing_logs: &[u16], exponents: &[u32], threads: usize) -> Option
     let mut pivot_of = vec![0usize; m];
     let mut pivot_row = vec![0u16; chunks * WORDS];
     for col in 0..m {
+        meter.check().ok()?;
         let p = (0..m).find(|&r| !used[r] && data[at(r, col)] != 0)?;
         used[p] = true;
         pivot_of[col] = p;
@@ -889,6 +976,7 @@ fn solve_fast(missing_logs: &[u16], exponents: &[u32], threads: usize) -> Option
                 }
             });
         }
+        meter.add(active as u64);
     }
     let inverse = pivot_of
         .iter()
@@ -903,8 +991,11 @@ fn solve_fast(missing_logs: &[u16], exponents: &[u32], threads: usize) -> Option
 
 /// Picks independent recovery exponents in ascending order and inverts the matrix
 /// `A[e][j] = c_j^e` by Gauss-Jordan elimination. When fewer than
-/// `missing_logs.len()` of the exponents are independent, returns how many are.
-fn solve(missing_logs: &[u16], exponents: &[u32]) -> Result<Solution, usize> {
+/// `missing_logs.len()` of the exponents are independent, or the job is cancelled,
+/// returns how many were found.
+///
+/// The progress stays where [`solve_fast`] left it until this gets further.
+fn solve(missing_logs: &[u16], exponents: &[u32], meter: &Meter<'_>) -> Result<Solution, usize> {
     let m = missing_logs.len();
     // Each accepted row: coefficients over the missing slices, and the combination
     // of the accepted exponents it stands for.
@@ -913,9 +1004,10 @@ fn solve(missing_logs: &[u16], exponents: &[u32]) -> Result<Solution, usize> {
     let mut pivots: Vec<usize> = Vec::with_capacity(m);
     let mut taken: Vec<u32> = Vec::with_capacity(m);
     for &e in exponents {
-        if taken.len() == m {
+        if taken.len() == m || meter.check().is_err() {
             break;
         }
+        meter.raise_to(meter.total() * taken.len() as u64 / m as u64);
         let mut row: Vec<u16> = missing_logs
             .iter()
             .map(|&log| recovery_factor(log, e))
@@ -964,12 +1056,51 @@ mod tests {
     use super::*;
     use crate::gf16::mul;
 
+    /// A meter nobody looks at.
+    fn meter() -> Meter<'static> {
+        static JOB: std::sync::LazyLock<Job> = std::sync::LazyLock::new(Job::new);
+        JOB.begin(Stage::Solving, 100).unwrap()
+    }
+
+    /// The progress does not go back when the second solver starts over, nor pass the
+    /// end of the stage.
+    #[test]
+    fn solving_never_goes_back() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![0]));
+        let log = std::sync::Arc::clone(&seen);
+        let job = Job::with_hook(move |job| {
+            let p = job.progress().unwrap();
+            assert!(p.done <= p.total);
+            log.lock().unwrap().push(p.done);
+        });
+        let logs = input_constant_logs(400);
+        let missing = &logs[..200];
+        // The row of exponent 65535 is that of exponent 0: singular at the end.
+        let mut exponents: Vec<u32> = (0..199).collect();
+        exponents.extend([65535, 300]);
+        let meter = job.begin(Stage::Solving, solve_steps(200)).unwrap();
+        assert!(solve_fast(missing, &exponents, 2, &meter).is_none());
+        let solution = solve(missing, &exponents, &meter).unwrap();
+        assert_eq!(solution.exponents.last(), Some(&300));
+        meter.finish().unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.is_sorted(), "{seen:?}");
+        assert_eq!(*seen.last().unwrap(), solve_steps(200));
+
+        // Without a singular matrix, the steps add up to the total.
+        let job = Job::new();
+        let meter = job.begin(Stage::Solving, solve_steps(200)).unwrap();
+        assert!(solve_fast(missing, &exponents[..199], 2, &meter).is_none());
+        solve_fast(&logs[..199], &exponents, 2, &meter).unwrap();
+        assert_eq!(job.progress().unwrap().done, solve_steps(199));
+    }
+
     #[test]
     fn solution_inverts_the_matrix() {
         let logs = input_constant_logs(40);
         let missing: Vec<u16> = [3usize, 7, 8, 20, 39].iter().map(|&i| logs[i]).collect();
         let exponents: Vec<u32> = (0..10).collect();
-        let s = solve(&missing, &exponents).unwrap();
+        let s = solve(&missing, &exponents, &meter()).unwrap();
         assert_eq!(s.exponents, [0, 1, 2, 3, 4]);
         // inverse * A = identity, with rows permuted by `columns`.
         for (row, &col) in s.columns.iter().enumerate() {
@@ -997,8 +1128,8 @@ mod tests {
                 .into_iter()
                 .collect();
             let exponents: Vec<u32> = (0..missing.len() as u32 + 3).map(|e| e * 7).collect();
-            let fast = solve_fast(&missing, &exponents, threads).unwrap();
-            let slow = solve(&missing, &exponents).unwrap();
+            let fast = solve_fast(&missing, &exponents, threads, &meter()).unwrap();
+            let slow = solve(&missing, &exponents, &meter()).unwrap();
             assert_eq!(fast.exponents, slow.exponents, "m {m}");
             // Same inverse, up to the order of the rows.
             for (row, &col) in slow.columns.iter().enumerate() {
@@ -1010,8 +1141,8 @@ mod tests {
     #[test]
     fn fast_solver_reports_singular_matrices() {
         let logs = input_constant_logs(10);
-        assert!(solve_fast(&[logs[1], logs[4]], &[0, 65535, 9], 1).is_none());
-        assert!(solve_fast(&[logs[1], logs[4]], &[0], 1).is_none());
+        assert!(solve_fast(&[logs[1], logs[4]], &[0, 65535, 9], 1, &meter()).is_none());
+        assert!(solve_fast(&[logs[1], logs[4]], &[0], 1, &meter()).is_none());
     }
 
     #[test]
@@ -1019,9 +1150,9 @@ mod tests {
         let logs = input_constant_logs(10);
         let missing = [logs[1], logs[4]];
         // Exponent 65535 gives the same row as exponent 0.
-        let s = solve(&missing, &[0, 65535, 9]).unwrap();
+        let s = solve(&missing, &[0, 65535, 9], &meter()).unwrap();
         assert_eq!(s.exponents, [0, 9]);
-        assert_eq!(solve(&missing, &[0, 65535]).unwrap_err(), 1);
+        assert_eq!(solve(&missing, &[0, 65535], &meter()).unwrap_err(), 1);
     }
 
     /// Makes every rename of a commit fail in turn. Whatever fails, no content is lost,
@@ -1069,13 +1200,19 @@ mod tests {
                     })
                     .collect();
                 let mut count = 0;
-                let result = commit(&mut moves, &taken, in_place, &mut |a, b| {
-                    count += 1;
-                    if count == fail_at + 1 {
-                        return Err(io::Error::other("injected"));
-                    }
-                    fs::rename(a, b)
-                });
+                let result = commit(
+                    &mut moves,
+                    &taken,
+                    in_place,
+                    &mut |a, b| {
+                        count += 1;
+                        if count == fail_at + 1 {
+                            return Err(io::Error::other("injected"));
+                        }
+                        fs::rename(a, b)
+                    },
+                    &meter(),
+                );
                 let mut after = HashMap::new();
                 for entry in fs::read_dir(&dir).unwrap() {
                     let entry = entry.unwrap();

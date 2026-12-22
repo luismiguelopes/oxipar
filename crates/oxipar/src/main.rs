@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use oxipar_core::{
-    CreateError, CreateOptions, FileStatus, IssueKind, LoadResult, Outcome, PacketDefect,
+    CreateError, CreateOptions, FileStatus, IssueKind, Job, LoadResult, Outcome, PacketDefect,
     RecoverySet, Redundancy, RepairAction, RepairError, RepairOptions, Slicing, VerifyOptions,
     VerifyReport, VolumeScheme, collect_inputs, create_set, discover_volumes, load_files,
     repair_set, verify_set,
@@ -351,7 +351,7 @@ fn create(
         }
     }
     let started = Instant::now();
-    match create_set(&output, &inputs.files, options) {
+    match create_set(&output, &inputs.files, options, &Job::new()) {
         Ok(report) => {
             if common.quiet < 2 {
                 for path in &report.skipped_empty {
@@ -399,7 +399,8 @@ fn load_and_verify(check: &CheckArgs) -> Result<(LoadResult, VerifyReport), Exit
         ExitCode::from(exit::INVALID_ARGUMENTS)
     })?;
     let started = Instant::now();
-    let loaded = collect_paths(file.clone(), Vec::new(), false).and_then(|p| load_files(&p));
+    let loaded =
+        collect_paths(file.clone(), Vec::new(), false).and_then(|p| load_files(&p, &Job::new()));
     let result = match loaded {
         Ok(r) => r,
         Err(e) => {
@@ -423,7 +424,7 @@ fn load_and_verify(check: &CheckArgs) -> Result<(LoadResult, VerifyReport), Exit
         full_hash: check.full_hash,
         whole_extras_only: check.rename_only,
     };
-    let report = match verify_set(set, &options) {
+    let report = match verify_set(set, &options, &Job::new()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
@@ -510,7 +511,7 @@ fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
         memory_limit: common.memory_limit(),
         in_place,
     };
-    match repair_set(&result, set, &report, &options) {
+    match repair_set(&result, set, &report, &options, &Job::new()) {
         Ok(done) => {
             if common.quiet == 0 {
                 if done.slices_recomputed > 0 {
@@ -665,7 +666,8 @@ fn print_conclusion(report: &VerifyReport, outcome: Outcome) {
 }
 
 fn inspect(file: PathBuf, extra: Vec<PathBuf>, no_volumes: bool) -> ExitCode {
-    let loaded = collect_paths(file, extra, no_volumes).and_then(|paths| load_files(&paths));
+    let loaded =
+        collect_paths(file, extra, no_volumes).and_then(|paths| load_files(&paths, &Job::new()));
     let result = match loaded {
         Ok(r) => r,
         Err(e) => {

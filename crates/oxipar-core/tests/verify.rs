@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use oxipar_core::{
-    CreateOptions, FileStatus, Outcome, Redundancy, Slicing, VerifyOptions, VerifyReport,
+    CreateOptions, FileStatus, Job, Outcome, Redundancy, Slicing, VerifyOptions, VerifyReport,
     create_set, load_with_volumes, verify_set,
 };
 
@@ -73,12 +73,12 @@ fn make_set(tag: &str) -> TempDir {
         redundancy: Redundancy::Count(4),
         ..CreateOptions::default()
     };
-    create_set(&tmp.path().join("set.par2"), &paths, &options).unwrap();
+    create_set(&tmp.path().join("set.par2"), &paths, &options, &Job::new()).unwrap();
     tmp
 }
 
 fn verify(dir: &Path, extra: &[&str]) -> VerifyReport {
-    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
     let set = loaded.primary_set().unwrap();
     let options = VerifyOptions {
         base_dir: dir.to_path_buf(),
@@ -86,7 +86,7 @@ fn verify(dir: &Path, extra: &[&str]) -> VerifyReport {
         threads: Some(2),
         ..VerifyOptions::default()
     };
-    let report = verify_set(set, &options).unwrap();
+    let report = verify_set(set, &options, &Job::new()).unwrap();
     check_locations(&report);
     report
 }
@@ -266,7 +266,7 @@ fn slices_of_one_file_found_in_another() {
 fn full_hash_and_rename_only() {
     let tmp = make_set("fullhash");
     let dir = tmp.path();
-    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
     let set = loaded.primary_set().unwrap();
     let run = |extra: &[&str], full_hash: bool, whole_extras_only: bool| {
         let options = VerifyOptions {
@@ -276,7 +276,7 @@ fn full_hash_and_rename_only() {
             full_hash,
             whole_extras_only,
         };
-        verify_set(set, &options).unwrap()
+        verify_set(set, &options, &Job::new()).unwrap()
     };
     assert_eq!(run(&[], true, false).outcome(), Outcome::AllCorrect);
 
@@ -307,18 +307,18 @@ fn periodic_data_after_damage() {
         redundancy: Redundancy::Count(4),
         ..CreateOptions::default()
     };
-    create_set(&tmp.path().join("set.par2"), &[path], &options).unwrap();
+    create_set(&tmp.path().join("set.par2"), &[path], &options, &Job::new()).unwrap();
     let damage = 12_500..15_000;
     edit(tmp.path(), "p.bin", |d| d[damage.clone()].fill(0xAA));
 
-    let loaded = load_with_volumes(tmp.path().join("set.par2")).unwrap();
+    let loaded = load_with_volumes(tmp.path().join("set.par2"), &Job::new()).unwrap();
     let set = loaded.primary_set().unwrap();
     let options = VerifyOptions {
         base_dir: tmp.path().to_path_buf(),
         threads: Some(2),
         ..VerifyOptions::default()
     };
-    let report = verify_set(set, &options).unwrap();
+    let report = verify_set(set, &options, &Job::new()).unwrap();
     let data = std::fs::read(tmp.path().join("p.bin")).unwrap();
     for (g, loc) in report.slices.iter().enumerate() {
         let start = g * SLICE as usize;
@@ -353,19 +353,19 @@ fn repeated_block_with_deletion() {
         redundancy: Redundancy::Count(1),
         ..CreateOptions::default()
     };
-    create_set(&tmp.path().join("set.par2"), &[path], &options).unwrap();
+    create_set(&tmp.path().join("set.par2"), &[path], &options, &Job::new()).unwrap();
     edit(tmp.path(), "r.bin", |d| {
         d.drain(15_000..15_012);
     });
 
-    let loaded = load_with_volumes(tmp.path().join("set.par2")).unwrap();
+    let loaded = load_with_volumes(tmp.path().join("set.par2"), &Job::new()).unwrap();
     let set = loaded.primary_set().unwrap();
     let options = VerifyOptions {
         base_dir: tmp.path().to_path_buf(),
         threads: Some(2),
         ..VerifyOptions::default()
     };
-    let report = verify_set(set, &options).unwrap();
+    let report = verify_set(set, &options, &Job::new()).unwrap();
     let data = std::fs::read(tmp.path().join("r.bin")).unwrap();
     for (g, loc) in report.slices.iter().enumerate() {
         let start = g * slice as usize;

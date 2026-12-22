@@ -2,6 +2,8 @@
 
 use std::io;
 
+use crate::job::{Cancelled, is_cancellation};
+
 /// Errors returned by `oxipar-core`.
 ///
 /// Damaged PAR2 data is *not* an error: the parser reports it as
@@ -19,10 +21,22 @@ pub enum Error {
         #[source]
         error: io::Error,
     },
+    /// The [`crate::Job`] was cancelled.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl From<Cancelled> for Error {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
 }
 
 impl Error {
     pub(crate) fn io(source_name: &str, error: io::Error) -> Self {
+        if is_cancellation(&error) {
+            return Self::Cancelled;
+        }
         Self::Io {
             source_name: source_name.to_owned(),
             error,

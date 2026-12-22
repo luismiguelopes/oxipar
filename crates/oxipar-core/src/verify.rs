@@ -34,6 +34,7 @@ use md5::{Digest, Md5};
 use crate::body::SliceChecksum;
 use crate::crc::{RollingCrc, extend_with_zeros};
 use crate::hash::{FileId, Md5Hash};
+use crate::job::{self, Cancelled, Job, Meter, Share, Stage};
 use crate::set::{FileEntry, RecoverySet};
 
 /// Bytes read from a file at a time.
@@ -67,6 +68,15 @@ pub enum VerifyError {
     /// The Main packet gives a slice size that is zero or not a multiple of 4.
     #[error("invalid slice size {0} in the Main packet")]
     InvalidSliceSize(u64),
+    /// The [`Job`] was cancelled.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl From<Cancelled> for VerifyError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
 }
 
 /// The state of one file of the set.
@@ -342,13 +352,13 @@ pub(crate) fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<us
 }
 
 /// MD5 and length of a whole file.
-fn hash_file(path: &Path) -> io::Result<(u64, Md5Hash)> {
+fn hash_file(path: &Path, share: &mut Share<'_>) -> io::Result<(u64, Md5Hash)> {
     let mut file = File::open(path)?;
     let mut hasher = Md5::new();
     let mut buf = vec![0u8; READ_CHUNK];
     let mut length = 0u64;
     loop {
-        let n = read_full(&mut file, &mut buf)?;
+        let n = job::read_full(&mut file, &mut buf, share)?;
         if n == 0 {
             break;
         }
@@ -381,6 +391,7 @@ fn scan_range(
     start: u64,
     end: u64,
     exhaustive: bool,
+    share: &mut Share<'_>,
 ) -> io::Result<Vec<(usize, u64)>> {
     let (table, filter) = if exhaustive {
         (&ctx.wanted, &ctx.wanted_filter)
@@ -403,6 +414,8 @@ fn scan_range(
     let mut register: Option<u32> = None;
     while buf_start + (pos as u64) < end {
         if !eof && buf.len() - pos < wanted {
+            share.check()?;
+            share.advance_to(buf_start + pos as u64 - start);
             if pos >= READ_CHUNK {
                 buf.drain(..pos);
                 buf_start += pos as u64;
@@ -552,8 +565,15 @@ fn scan_ends(
     Ok(found)
 }
 
-/// Checks the full-size slices `first..first + count` of a file of the set at their
-/// original offsets, except those in `skip`.
+/// The full-size slices of a file of the set to check at their original offsets.
+#[derive(Debug)]
+struct Recheck {
+    input: usize,
+    /// Global slice numbers and offsets.
+    slices: Vec<(usize, u64)>,
+}
+
+/// Checks slices of a file of the set at their original offsets.
 ///
 /// The rolling search jumps one slice ahead after every match. When data repeats
 /// (a periodic pattern, runs of equal slices), a window that matches one slice at
@@ -562,28 +582,20 @@ fn scan_ends(
 fn check_in_place(
     path: &Path,
     ctx: &Context,
-    length: u64,
-    first: usize,
-    count: usize,
-    skip: &HashSet<usize>,
+    slices: &[(usize, u64)],
+    share: &mut Share<'_>,
 ) -> io::Result<Vec<(usize, u64)>> {
-    let l = ctx.slice_len;
     let mut found = Vec::new();
-    let mut file = None;
-    for k in 0..count {
-        let g = first + k;
-        let offset = k as u64 * l as u64;
-        let slice = &ctx.slices[g];
-        let Some(sum) = slice.sum else { continue };
-        if skip.contains(&g) || slice.data_len != l as u64 || offset + l as u64 > length {
+    let mut file = File::open(path)?;
+    let mut data = vec![0u8; ctx.slice_len];
+    for &(g, offset) in slices {
+        let Some(sum) = ctx.slices[g].sum else {
             continue;
-        }
-        let file = match &mut file {
-            Some(f) => f,
-            None => file.insert(File::open(path)?),
         };
-        let data = read_at(file, offset, l)?;
-        if crc32fast::hash(&data) == sum.crc32 && crate::hash::md5(&data) == sum.md5 {
+        file.seek(SeekFrom::Start(offset))?;
+        let n = job::read_full(&mut file, &mut data, share)?;
+        let data = &data[..n];
+        if crc32fast::hash(data) == sum.crc32 && crate::hash::md5(data) == sum.md5 {
             found.push((g, offset));
         }
     }
@@ -713,9 +725,14 @@ enum Done {
     Found(Vec<(usize, u64)>),
 }
 
-fn run_work(work: Work, inputs: &[Input], ctx: &Context) -> io::Result<Done> {
+fn run_work(
+    work: Work,
+    inputs: &[Input],
+    ctx: &Context,
+    share: &mut Share<'_>,
+) -> io::Result<Done> {
     match work {
-        Work::Md5 { input } => hash_file(&inputs[input].path).map(|(_, md5)| Done::Md5(md5)),
+        Work::Md5 { input } => hash_file(&inputs[input].path, share).map(|(_, md5)| Done::Md5(md5)),
         Work::Scan {
             input,
             start,
@@ -723,14 +740,14 @@ fn run_work(work: Work, inputs: &[Input], ctx: &Context) -> io::Result<Done> {
             last,
         } => {
             let i = &inputs[input];
-            let mut found = scan_range(&i.path, ctx, start, end, false)?;
+            let mut found = scan_range(&i.path, ctx, start, end, false, share)?;
             if last {
                 found.extend(scan_ends(&i.path, ctx, i.length, i.own)?);
             }
             Ok(Done::Found(found))
         }
         Work::Rescan { input, start, end } => {
-            scan_range(&inputs[input].path, ctx, start, end, true).map(Done::Found)
+            scan_range(&inputs[input].path, ctx, start, end, true, share).map(Done::Found)
         }
     }
 }
@@ -761,13 +778,23 @@ fn gather(
     }
 }
 
-/// Runs `work` on `threads` threads; the results are in the order of `work`.
+/// Bytes that `work` goes through.
+fn work_size(work: &Work, inputs: &[Input]) -> u64 {
+    match *work {
+        Work::Md5 { input } => inputs[input].length,
+        Work::Scan { start, end, .. } | Work::Rescan { start, end, .. } => end - start,
+    }
+}
+
+/// Runs `work` on `threads` threads as one stage of the job; the results are in the order of `work`.
 fn run_all(
     work: &[Work],
     inputs: &[Input],
     ctx: &Context,
     threads: usize,
-) -> Vec<Option<io::Result<Done>>> {
+    (job, stage): (&Job, Stage),
+) -> Result<Vec<Option<io::Result<Done>>>, Cancelled> {
+    let meter = job.begin(stage, work.iter().map(|w| work_size(w, inputs)).sum())?;
     let results: Vec<Mutex<Option<io::Result<Done>>>> =
         (0..work.len()).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
@@ -777,7 +804,14 @@ fn run_all(
                 loop {
                     let job = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&w) = work.get(job) else { break };
-                    let done = run_work(w, inputs, ctx);
+                    if meter.check().is_err() {
+                        break;
+                    }
+                    let mut share = meter.share(work_size(&w, inputs));
+                    let done = run_work(w, inputs, ctx, &mut share);
+                    if meter.check().is_ok() {
+                        share.complete();
+                    }
                     if let Ok(mut slot) = results[job].lock() {
                         *slot = Some(done);
                     }
@@ -785,10 +819,12 @@ fn run_all(
             });
         }
     });
-    results
+    // Once cancelled, some results are missing or are errors: none can be used.
+    meter.finish()?;
+    Ok(results
         .into_iter()
         .map(|r| r.into_inner().ok().flatten())
-        .collect()
+        .collect())
 }
 
 /// Segments of a file scanned by one thread: a multiple of the slice size, so an
@@ -801,9 +837,14 @@ const MEMORY_BUDGET: u64 = 1 << 30;
 /// Verifies the files of `set`.
 ///
 /// Never modifies anything. File-level problems (missing, damaged, unreadable) are
-/// reported in the result; only an unusable Main packet is an error.
-pub fn verify_set(set: &RecoverySet, options: &VerifyOptions) -> Result<VerifyReport, VerifyError> {
-    verify_with_segments(set, options, SEGMENT_BYTES)
+/// reported in the result; only an unusable Main packet is an error, or cancelling
+/// `job`, which can be done at any time.
+pub fn verify_set(
+    set: &RecoverySet,
+    options: &VerifyOptions,
+    job: &Job,
+) -> Result<VerifyReport, VerifyError> {
+    verify_with_segments(set, options, SEGMENT_BYTES, job)
 }
 
 /// [`verify_set`] with a chosen segment size, so tests can cut files into many
@@ -812,6 +853,7 @@ fn verify_with_segments(
     set: &RecoverySet,
     options: &VerifyOptions,
     segment_bytes: u64,
+    job: &Job,
 ) -> Result<VerifyReport, VerifyError> {
     let main = set.main.as_ref().ok_or(VerifyError::NoMainPacket)?;
     let slice_size = main.slice_size;
@@ -1006,10 +1048,11 @@ fn verify_with_segments(
     let mut found: Vec<Vec<(usize, u64)>> = vec![Vec::new(); inputs.len()];
     let mut md5s: Vec<Option<Md5Hash>> = vec![None; inputs.len()];
     let mut errors: Vec<Option<String>> = vec![None; inputs.len()];
-    let results = run_all(&work, &inputs, &ctx, threads);
+    let results = run_all(&work, &inputs, &ctx, threads, (job, Stage::Scanning))?;
     gather(&work, results, &mut found, &mut md5s, &mut errors);
 
     // Slices of a file of the set not found anywhere in it: also try them in place.
+    let mut rechecks: Vec<Recheck> = Vec::new();
     for (i, input) in inputs.iter().enumerate() {
         let Some(t) = input.own else { continue };
         let Some(first) = targets[t].first_slice else {
@@ -1019,14 +1062,32 @@ fn verify_with_segments(
             continue;
         }
         let seen: HashSet<usize> = found[i].iter().map(|&(g, _)| g).collect();
-        let count = targets[t].report.slice_count as usize;
-        if (first..first + count).all(|g| seen.contains(&g)) {
-            continue;
+        let slices: Vec<(usize, u64)> = (0..targets[t].report.slice_count)
+            .map(|k| (first + k as usize, k * slice_size))
+            .filter(|&(g, offset)| {
+                !seen.contains(&g)
+                    && ctx.slices[g].data_len == slice_size
+                    && offset + slice_size <= input.length
+            })
+            .collect();
+        if !slices.is_empty() {
+            rechecks.push(Recheck { input: i, slices });
         }
-        match check_in_place(&input.path, &ctx, input.length, first, count, &seen) {
-            Ok(more) => found[i].extend(more),
-            Err(e) => errors[i] = Some(e.to_string()),
+    }
+    if !rechecks.is_empty() {
+        let size = |r: &Recheck| r.slices.len() as u64 * slice_size;
+        let meter: Meter<'_> = job.begin(Stage::Rechecking, rechecks.iter().map(size).sum())?;
+        for r in &rechecks {
+            let mut share = meter.share(size(r));
+            let result = check_in_place(&inputs[r.input].path, &ctx, &r.slices, &mut share);
+            meter.check()?;
+            share.complete();
+            match result {
+                Ok(more) => found[r.input].extend(more),
+                Err(e) => errors[r.input] = Some(e.to_string()),
+            }
         }
+        meter.finish()?;
     }
 
     // Second pass, when full-size slices are still missing: search the inputs that
@@ -1068,8 +1129,10 @@ fn verify_with_segments(
                 start = end;
             }
         }
-        let results = run_all(&rescan, &inputs, &ctx, threads);
-        gather(&rescan, results, &mut found, &mut md5s, &mut errors);
+        if !rescan.is_empty() {
+            let results = run_all(&rescan, &inputs, &ctx, threads, (job, Stage::Rescanning))?;
+            gather(&rescan, results, &mut found, &mut md5s, &mut errors);
+        }
     }
 
     let found_sets: Vec<HashSet<(usize, u64)>> =
@@ -1319,7 +1382,7 @@ mod tests {
             redundancy: Redundancy::Count(3),
             ..CreateOptions::default()
         };
-        create_set(&dir.join("set.par2"), &paths, &options).unwrap();
+        create_set(&dir.join("set.par2"), &paths, &options, &Job::new()).unwrap();
         // Shift a by one byte, cut a hole in it, and append b and c to it.
         let mut a = std::fs::read(&paths[0]).unwrap();
         a.insert(0, 0xAA);
@@ -1329,15 +1392,15 @@ mod tests {
         std::fs::write(&paths[0], a).unwrap();
         std::fs::remove_file(&paths[1]).unwrap();
 
-        let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+        let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
         let set = loaded.primary_set().unwrap();
         let options = VerifyOptions {
             base_dir: dir.clone(),
             ..VerifyOptions::default()
         };
-        let whole = verify_with_segments(set, &options, u64::MAX / 2).unwrap();
+        let whole = verify_with_segments(set, &options, u64::MAX / 2, &Job::new()).unwrap();
         for segment in [1, 256, 1000, 4096] {
-            let cut = verify_with_segments(set, &options, segment).unwrap();
+            let cut = verify_with_segments(set, &options, segment, &Job::new()).unwrap();
             assert_eq!(cut.slices, whole.slices, "segment {segment}");
             assert_eq!(cut.files, whole.files, "segment {segment}");
         }

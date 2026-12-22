@@ -12,13 +12,16 @@ command-line tool.
   AVX2 build chosen at run time.
 - Built for damaged input: packets are found wherever they are, every packet's MD5
   is checked, and slices are found at any offset, in renamed or shifted copies.
+- Progress and cancellation: every operation takes a `Job`, a handle that another
+  thread can use to read the current stage and its progress, or to stop the work. A
+  cancelled operation cleans up after itself and never leaves a file half repaired.
 - Bounded memory: creation and repair split the work into passes when the
   recovery data does not fit in the memory limit.
 
 ```rust
 use std::path::{Path, PathBuf};
 use oxipar_core::{
-    CreateOptions, Outcome, Redundancy, RepairOptions, VerifyOptions, create_set,
+    CreateOptions, Job, Outcome, Redundancy, RepairOptions, VerifyOptions, create_set,
     load_with_volumes, repair_set, verify_set,
 };
 
@@ -27,14 +30,16 @@ let options = CreateOptions {
     redundancy: Redundancy::Percent(10),
     ..CreateOptions::default()
 };
-create_set(Path::new("archive.par2"), &[PathBuf::from("data.bin")], &options)?;
+let job = Job::new(); // to follow or cancel the work from another thread
+create_set(Path::new("archive.par2"), &[PathBuf::from("data.bin")], &options, &job)?;
 
 // Later: verify, and repair if needed.
-let loaded = load_with_volumes("archive.par2")?;
+let loaded = load_with_volumes("archive.par2", &job)?;
 let set = loaded.primary_set().ok_or("no recovery set")?;
-let report = verify_set(set, &VerifyOptions { base_dir: ".".into(), ..Default::default() })?;
+let options = VerifyOptions { base_dir: ".".into(), ..Default::default() };
+let report = verify_set(set, &options, &job)?;
 if report.outcome() == Outcome::RepairPossible {
-    repair_set(&loaded, set, &report, &RepairOptions::default())?;
+    repair_set(&loaded, set, &report, &RepairOptions::default(), &job)?;
 }
 ```
 

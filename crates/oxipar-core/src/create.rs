@@ -6,7 +6,7 @@
 //! par2cmdline writes.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::body::SliceChecksum;
@@ -16,6 +16,7 @@ use md5::{Digest, Md5};
 use crate::encoder::{MemoryPlan, Outputs, RecoveryEncoder};
 use crate::hash::{FileId, Md5Hash, RecoverySetId, md5};
 use crate::hashing::{FileHashes, MD5_16K_LEN, SliceHasherPool, WholeFilePool};
+use crate::job::{Cancelled, Job, Meter, Stage, read_full};
 use crate::packet::{HEADER_LEN, PacketType, encode_packet};
 use crate::recovery::{
     PlanError, VolumePlan, VolumeScheme, plan_volumes, shift_plans, slices_for_percent,
@@ -88,9 +89,27 @@ pub enum CreateError {
     /// The recovery slices cannot be laid out as requested.
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// The [`Job`] was cancelled. The files written were removed.
+    #[error("cancelled")]
+    Cancelled,
     /// An I/O error.
     #[error(transparent)]
-    Io(#[from] crate::Error),
+    Io(crate::Error),
+}
+
+impl From<crate::Error> for CreateError {
+    fn from(error: crate::Error) -> Self {
+        match error {
+            crate::Error::Cancelled => Self::Cancelled,
+            error => Self::Io(error),
+        }
+    }
+}
+
+impl From<Cancelled> for CreateError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
 }
 
 /// The default Creator text.
@@ -534,20 +553,6 @@ struct Planned<'a> {
     file_id: FileId,
 }
 
-/// Reads up to `buf.len()` bytes, stopping early only at end of file.
-fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
-
 /// Creates a recovery set: the index file `output` and its recovery volumes
 /// (`base.volXX+YY.par2`, next to `output`).
 ///
@@ -555,11 +560,13 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 /// order the files). When the recovery data does not fit in the memory limit, the
 /// files are read again in parts, once per extra pass. Empty files are left out and listed in the report, as
 /// par2cmdline does. No output file may exist yet; if anything fails, the files
-/// written so far are removed.
+/// written so far are removed. That includes cancelling `job`, which can be done at
+/// any time.
 pub fn create_set(
     output: &Path,
     inputs: &[PathBuf],
     options: &CreateOptions,
+    job: &Job,
 ) -> Result<CreateReport, CreateError> {
     let io_err = |p: &Path, e| crate::Error::io(&p.display().to_string(), e);
     let base = match &options.base_path {
@@ -573,7 +580,10 @@ pub fn create_set(
     // 1. Names, lengths, and file IDs (which need only the first 16 KiB).
     let mut planned = Vec::new();
     let mut skipped_empty = Vec::new();
+    let meter = job.begin(Stage::Preparing, inputs.len() as u64)?;
     for (order, path) in inputs.iter().enumerate() {
+        meter.check()?;
+        meter.add(1);
         let meta = fs::metadata(path).map_err(|e| io_err(path, e))?;
         if !meta.is_file() {
             return Err(CreateError::NotAFile(path.clone()));
@@ -585,7 +595,7 @@ pub fn create_set(
         }
         let mut head = vec![0u8; MD5_16K_LEN as usize];
         let mut file = File::open(path).map_err(|e| io_err(path, e))?;
-        let n = read_full(&mut file, &mut head).map_err(|e| io_err(path, e))?;
+        let n = crate::verify::read_full(&mut file, &mut head).map_err(|e| io_err(path, e))?;
         let desc = FileDescPacket {
             file_id: FileId::default(),
             md5: Md5Hash::default(),
@@ -601,6 +611,7 @@ pub fn create_set(
             file_id: desc.compute_file_id(),
         });
     }
+    meter.finish()?;
     planned.sort_by(|a, b| a.file_id.cmp_numeric(&b.file_id));
 
     // 2. Slice size and recovery layout.
@@ -680,6 +691,7 @@ pub fn create_set(
             threads,
         )
     });
+    let meter = job.begin(Stage::Hashing, lengths.iter().sum())?;
     // Slice checksums and whole-file MD5s are computed on helper threads, while
     // this thread reads and feeds the encoder. The whole-file MD5 of one file is
     // sequential, but files are spread over several workers.
@@ -695,8 +707,9 @@ pub fn create_set(
         let file = File::open(p.path).map_err(|e| io_err(p.path, e))?;
         let mut reader = BufReader::with_capacity(slice_len.clamp(64 * 1024, 4 << 20), file);
         let first_slice = next_slice;
+        let mut share = meter.share(p.length);
         loop {
-            let n = read_full(&mut reader, &mut buf).map_err(|e| io_err(p.path, e))?;
+            let n = read_full(&mut reader, &mut buf, &mut share).map_err(|e| io_err(p.path, e))?;
             if n == 0 {
                 break;
             }
@@ -767,11 +780,20 @@ pub fn create_set(
         return Err(CreateError::InputChanged(path));
     }
     let recovery = encoder.map(RecoveryEncoder::into_outputs);
+    meter.finish()?;
 
     // 4. Write everything, removing partial output on failure.
     let mut written: Vec<PathBuf> = Vec::new();
     let result = if range == slice_len {
-        write_outputs(&set, output, &volume_paths, &plans, recovery, &mut written)
+        write_outputs(
+            &set,
+            output,
+            &volume_paths,
+            &plans,
+            recovery,
+            &mut written,
+            job,
+        )
     } else {
         let layout = Layout {
             set: &set,
@@ -782,7 +804,7 @@ pub fn create_set(
             input_slices: input_slices as usize,
             memory,
         };
-        write_in_passes(&layout, output, recovery, threads, &mut written)
+        write_in_passes(&layout, output, recovery, threads, &mut written, job)
     };
     if let Err(e) = result {
         for path in &written {
@@ -806,7 +828,9 @@ fn write_outputs(
     plans: &[VolumePlan],
     mut recovery: Option<Outputs>,
     written: &mut Vec<PathBuf>,
+    job: &Job,
 ) -> Result<(), CreateError> {
+    let meter = job.begin(Stage::Writing, recovery_bytes(set, plans))?;
     write_new_file(output, written, |w| set.write_index(w))?;
     let base = plans.first().map_or(0, |p| p.first) as usize;
     for (path, plan) in volume_paths.iter().zip(plans) {
@@ -818,10 +842,24 @@ fn write_outputs(
                 if let Some(outputs) = &mut recovery {
                     buf.extend_from_slice(outputs.get(start + j));
                 }
+                count_slice(&meter, buf)
             })
             .map(|_| ())
         })?;
     }
+    Ok(meter.finish()?)
+}
+
+/// Bytes of recovery data in the volumes.
+fn recovery_bytes(set: &IndexSet, plans: &[VolumePlan]) -> u64 {
+    let slices: u64 = plans.iter().map(|p| u64::from(p.count)).sum();
+    slices * set.main.slice_size
+}
+
+/// Counts a recovery slice about to be written, unless the job is cancelled.
+fn count_slice(meter: &Meter<'_>, data: &[u8]) -> io::Result<()> {
+    meter.check()?;
+    meter.add(data.len() as u64);
     Ok(())
 }
 
@@ -850,7 +888,9 @@ fn write_in_passes(
     mut first: Option<Outputs>,
     threads: usize,
     written: &mut Vec<PathBuf>,
+    job: &Job,
 ) -> Result<(), CreateError> {
+    let meter = job.begin(Stage::Writing, recovery_bytes(layout.set, layout.plans))?;
     let set = layout.set;
     let slice_len = layout.slice_len;
     let range = layout.memory.range;
@@ -876,6 +916,7 @@ fn write_in_passes(
                 h.update(&buf);
                 hashers.push(h);
                 buf.resize(slice_len, 0);
+                count_slice(&meter, buf)
             })?;
             Ok(())
         })?;
@@ -885,8 +926,9 @@ fn write_in_passes(
         .flat_map(|p| p.first..p.first + p.count)
         .collect();
     drop(first);
+    meter.finish()?;
 
-    let io_err = |p: &Path, e| CreateError::Io(crate::Error::io(&p.display().to_string(), e));
+    let io_err = |p: &Path, e| CreateError::from(crate::Error::io(&p.display().to_string(), e));
     let mut volumes = Vec::with_capacity(layout.volume_paths.len());
     for path in layout.volume_paths {
         volumes.push(
@@ -899,6 +941,13 @@ fn write_in_passes(
     // Recovery data starts after the packet header and the 4-byte exponent.
     let data_at = (HEADER_LEN + 4) as u64;
     let slice = slice_len as u64;
+    // What is left of every slice after the first pass.
+    let rest = |length: u64| length.saturating_sub(range as u64);
+    let to_read: u64 = (layout.planned.iter())
+        .map(|p| p.length / slice * rest(slice) + rest(p.length % slice))
+        .sum();
+    let to_write = exponents.len() as u64 * rest(slice);
+    let meter = job.begin(Stage::Computing, to_read + to_write)?;
     let mut buf = vec![0u8; range];
     let mut start = range;
     while start < slice_len {
@@ -917,9 +966,14 @@ fn write_in_passes(
                 let data_len = (p.length - k * slice).min(slice) as usize;
                 if data_len > start {
                     let n = data_len.min(end) - start;
-                    file.seek(SeekFrom::Start(k * slice + start as u64))
-                        .and_then(|_| file.read_exact(&mut buf[..n]))
+                    let mut share = meter.share(n as u64);
+                    let got = file
+                        .seek(SeekFrom::Start(k * slice + start as u64))
+                        .and_then(|_| read_full(&mut file, &mut buf[..n], &mut share))
                         .map_err(|e| io_err(p.path, e))?;
+                    if got < n {
+                        return Err(io_err(p.path, io::ErrorKind::UnexpectedEof.into()));
+                    }
                     encoder.add_input_slice(index, &buf[..n]);
                 }
                 index += 1;
@@ -934,9 +988,13 @@ fn write_in_passes(
                 .and_then(|_| volumes[v].write_all(data))
                 .map_err(|err| io_err(path, err))?;
             hashers[j].update(data);
+            meter.check()?;
+            meter.add(data.len() as u64);
         }
         start = end;
     }
+    meter.finish()?;
+    let meter = job.begin(Stage::Flushing, volumes.len() as u64)?;
     for ((hasher, &(v, offset)), path) in hashers
         .into_iter()
         .zip(&places)
@@ -949,9 +1007,11 @@ fn write_in_passes(
             .map_err(|e| io_err(path, e))?;
     }
     for (file, path) in volumes.iter().zip(layout.volume_paths) {
+        meter.check()?;
         file.sync_all().map_err(|e| io_err(path, e))?;
+        meter.add(1);
     }
-    Ok(())
+    Ok(meter.finish()?)
 }
 
 /// Creates `path` (which must not exist), records it in `written`, and fills it.

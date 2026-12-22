@@ -6,7 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{fixture, fixture_bytes, magic_offsets};
-use oxipar_core::{CreateError, CreateOptions, Redundancy, Slicing, VolumeScheme, create_set};
+use oxipar_core::{CreateError, CreateOptions, Job, Redundancy, Slicing, VolumeScheme, create_set};
 
 /// The text of the creator packet.
 const CREATOR: &str = concat!("Created by oxipar version ", env!("CARGO_PKG_VERSION"), ".");
@@ -55,7 +55,7 @@ fn create_like_fixture(dir: &str, slice: u64, inputs: &[&str]) -> (Vec<u8>, Vec<
         .iter()
         .map(|f| fixture(&format!("{dir}/{f}")))
         .collect();
-    let report = create_set(&output, &inputs, &options).unwrap();
+    let report = create_set(&output, &inputs, &options, &Job::new()).unwrap();
     let ours = std::fs::read(&output).unwrap();
     let theirs = fixture_bytes(&format!("{dir}/{dir}.par2"));
     (ours, theirs, report.skipped_empty.len())
@@ -93,12 +93,12 @@ fn created_index_round_trips_through_the_parser() {
         ..CreateOptions::default()
     };
     let inputs = [fixture("basic/random.bin"), fixture("basic/small.txt")];
-    let report = create_set(&output, &inputs, &options).unwrap();
+    let report = create_set(&output, &inputs, &options, &Job::new()).unwrap();
     assert!(report.volumes.is_empty());
     // 50 000 + 14 bytes in at most 10 slices: 9 + 1 with 5 560-byte slices.
     assert!(report.set.slice_count() <= 10);
 
-    let loaded = oxipar_core::load_files(&[&output]).unwrap();
+    let loaded = oxipar_core::load_files(&[&output], &Job::new()).unwrap();
     assert!(loaded.issues.is_empty());
     let set = loaded.primary_set().unwrap();
     assert_eq!(set.id, report.set.set_id);
@@ -116,25 +116,43 @@ fn refuses_to_overwrite_and_rejects_outside_files() {
         base_path: Some(fixture("basic")),
         ..CreateOptions::default()
     };
-    let err = create_set(&output, &[fixture("basic/small.txt")], &options).unwrap_err();
+    let err = create_set(
+        &output,
+        &[fixture("basic/small.txt")],
+        &options,
+        &Job::new(),
+    )
+    .unwrap_err();
     assert!(matches!(err, CreateError::OutputExists(_)));
     assert_eq!(std::fs::read(&output).unwrap(), b"keep me");
 
     let other = tmp.path().join("new.par2");
-    let err = create_set(&other, &[fixture("withempty/part.bin")], &options).unwrap_err();
+    let err = create_set(
+        &other,
+        &[fixture("withempty/part.bin")],
+        &options,
+        &Job::new(),
+    )
+    .unwrap_err();
     assert!(matches!(err, CreateError::InvalidName { .. }));
     assert!(!other.exists());
-    let err = create_set(&other, &[fixture("basic/sub")], &options).unwrap_err();
+    let err = create_set(&other, &[fixture("basic/sub")], &options, &Job::new()).unwrap_err();
     assert!(matches!(err, CreateError::NotAFile(_)), "{err}");
     let wrong = tmp.path().join("set.txt");
-    let err = create_set(&wrong, &[fixture("basic/small.txt")], &options).unwrap_err();
+    let err = create_set(&wrong, &[fixture("basic/small.txt")], &options, &Job::new()).unwrap_err();
     assert!(matches!(err, CreateError::InvalidOutputName(_)), "{err}");
 
     let options = CreateOptions {
         base_path: Some(fixture("withempty")),
         ..options
     };
-    let err = create_set(&other, &[fixture("withempty/empty.dat")], &options).unwrap_err();
+    let err = create_set(
+        &other,
+        &[fixture("withempty/empty.dat")],
+        &options,
+        &Job::new(),
+    )
+    .unwrap_err();
     assert!(matches!(err, CreateError::NoFiles));
 }
 
@@ -161,7 +179,7 @@ fn assert_set_matches(dir: &str, name: &str, inputs: &[&str], options: CreateOpt
         .iter()
         .map(|f| fixture(&format!("{dir}/{f}")))
         .collect();
-    let report = create_set(&output, &inputs, &options).unwrap();
+    let report = create_set(&output, &inputs, &options, &Job::new()).unwrap();
 
     let ours: Vec<&PathBuf> = std::iter::once(&report.index_path)
         .chain(report.volumes.iter().map(|(p, _)| p))
@@ -258,6 +276,7 @@ fn existing_volume_blocks_creation_and_nothing_is_written() {
         &tmp.path().join("s.par2"),
         &[fixture("basic/small.txt")],
         &options,
+        &Job::new(),
     )
     .unwrap_err();
     assert!(matches!(err, CreateError::OutputExists(_)));
@@ -315,7 +334,13 @@ fn memory_limited_passes_give_identical_files() {
             memory_limit: limit,
             ..CreateOptions::default()
         };
-        create_set(&dir.join(format!("{name}.par2")), &inputs, &options).unwrap()
+        create_set(
+            &dir.join(format!("{name}.par2")),
+            &inputs,
+            &options,
+            &Job::new(),
+        )
+        .unwrap()
     };
     let reference = make("one", None);
     // 1 byte: one chunk (256 bytes) per pass, 5 passes with a short last one.
