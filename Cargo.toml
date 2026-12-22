@@ -15,6 +15,7 @@ oxipar-core = { path = "crates/oxipar-core", version = "0.1.1", default-features
 md-5 = "0.10"
 crc32fast = "1"
 thiserror = "2"
+signal-hook = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 
 [workspace.lints.rust]
