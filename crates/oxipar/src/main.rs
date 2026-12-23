@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod progress;
+
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,11 +11,12 @@ use std::time::Instant;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use oxipar_core::{
-    CreateError, CreateOptions, FileStatus, IssueKind, Job, LoadResult, Outcome, PacketDefect,
-    RecoverySet, Redundancy, RepairAction, RepairError, RepairOptions, Slicing, VerifyOptions,
-    VerifyReport, VolumeScheme, collect_inputs, create_set, discover_volumes, load_files,
-    repair_set, verify_set,
+    CreateError, CreateOptions, Error, FileStatus, IssueKind, Job, LoadResult, Outcome,
+    PacketDefect, RecoverySet, Redundancy, RepairAction, RepairError, RepairOptions, Slicing,
+    VerifyError, VerifyOptions, VerifyReport, VolumeScheme, collect_inputs, create_set,
+    discover_volumes, load_files, repair_set, verify_set,
 };
+use progress::Watcher;
 
 /// Exit codes, the same as par2cmdline's.
 mod exit {
@@ -62,7 +65,7 @@ struct Common {
     /// work is done in several passes, which costs little; swapping costs far more.
     #[arg(short = 'm', long)]
     memory: Option<u64>,
-    /// Less output: -q prints only the conclusion, -q -q nothing.
+    /// Less output: no progress bar; -q prints only the conclusion, -q -q nothing.
     #[arg(short = 'q', long, action = ArgAction::Count)]
     quiet: u8,
     /// More output: timings and details.
@@ -71,6 +74,18 @@ struct Common {
 }
 
 impl Common {
+    /// Starts the progress bar and the handling of Ctrl-C.
+    fn watch(&self) -> Watcher {
+        Watcher::start(self.quiet == 0)
+    }
+
+    /// Says what a cancelled command left behind.
+    fn print_interrupted(&self, state: &str) {
+        if self.quiet < 2 {
+            eprintln!("interrupted: {state}");
+        }
+    }
+
     fn memory_limit(&self) -> Option<u64> {
         self.memory.map(|mib| mib.saturating_mul(1 << 20))
     }
@@ -277,15 +292,50 @@ fn main() -> ExitCode {
                     return ExitCode::from(exit::INVALID_ARGUMENTS);
                 }
             };
-            create(output, &files, recurse, follow_symlinks, &options, &common)
+            let watcher = common.watch();
+            let code = create(
+                output,
+                &files,
+                recurse,
+                follow_symlinks,
+                &options,
+                &common,
+                &watcher,
+            );
+            watcher.finish();
+            code
         }
-        Command::Verify { check } => verify(&check),
-        Command::Repair { check, in_place } => repair(&check, in_place),
+        Command::Verify { check } => with_files(&check, |par2, extra, watcher| {
+            verify(&check, par2, extra, watcher)
+        }),
+        Command::Repair { check, in_place } => with_files(&check, |par2, extra, watcher| {
+            repair(&check, in_place, par2, extra, watcher)
+        }),
         Command::Inspect {
             file,
             extra,
             no_volumes,
         } => inspect(file, extra, no_volumes),
+    }
+}
+
+/// Runs `verify` or `repair` on the .par2 file and the extra files of the command line.
+/// Ctrl-C is only handled once they are known, not while a list is typed in.
+fn with_files(
+    check: &CheckArgs,
+    command: impl FnOnce(PathBuf, Vec<PathBuf>, &Watcher) -> ExitCode,
+) -> ExitCode {
+    match check.files() {
+        Ok((par2, extra)) => {
+            let watcher = check.common.watch();
+            let code = command(par2, extra, &watcher);
+            watcher.finish();
+            code
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(exit::INVALID_ARGUMENTS)
+        }
     }
 }
 
@@ -329,6 +379,7 @@ fn create(
     follow_symlinks: bool,
     options: &CreateOptions,
     common: &Common,
+    watcher: &Watcher,
 ) -> ExitCode {
     let has_ext = output
         .extension()
@@ -351,7 +402,7 @@ fn create(
         }
     }
     let started = Instant::now();
-    match create_set(&output, &inputs.files, options, &Job::new()) {
+    match watcher.run(|job| create_set(&output, &inputs.files, options, job)) {
         Ok(report) => {
             if common.quiet < 2 {
                 for path in &report.skipped_empty {
@@ -380,6 +431,10 @@ fn create(
             }
             ExitCode::SUCCESS
         }
+        Err(CreateError::Cancelled) => {
+            common.print_interrupted("nothing was created");
+            ExitCode::FAILURE // not used: the process ends as interrupted
+        }
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::from(match e {
@@ -392,17 +447,22 @@ fn create(
 
 /// Loads the set and verifies its files, printing the verification at the normal
 /// output level. Returns the exit code to stop with when there is nothing more to do.
-fn load_and_verify(check: &CheckArgs) -> Result<(LoadResult, VerifyReport), ExitCode> {
+fn load_and_verify(
+    check: &CheckArgs,
+    file: PathBuf,
+    extra: Vec<PathBuf>,
+    watcher: &Watcher,
+) -> Result<(LoadResult, VerifyReport), ExitCode> {
     let common = &check.common;
-    let (file, extra) = check.files().map_err(|e| {
-        eprintln!("error: {e}");
-        ExitCode::from(exit::INVALID_ARGUMENTS)
-    })?;
     let started = Instant::now();
-    let loaded =
-        collect_paths(file.clone(), Vec::new(), false).and_then(|p| load_files(&p, &Job::new()));
+    let loaded = collect_paths(file.clone(), Vec::new(), false)
+        .and_then(|paths| watcher.run(|job| load_files(&paths, job)));
     let result = match loaded {
         Ok(r) => r,
+        Err(Error::Cancelled) => {
+            common.print_interrupted("no file was changed");
+            return Err(ExitCode::FAILURE);
+        }
         Err(e) => {
             eprintln!("error: {e}");
             return Err(ExitCode::from(exit::INVALID_ARGUMENTS));
@@ -424,8 +484,12 @@ fn load_and_verify(check: &CheckArgs) -> Result<(LoadResult, VerifyReport), Exit
         full_hash: check.full_hash,
         whole_extras_only: check.rename_only,
     };
-    let report = match verify_set(set, &options, &Job::new()) {
+    let report = match watcher.run(|job| verify_set(set, &options, job)) {
         Ok(r) => r,
+        Err(VerifyError::Cancelled) => {
+            common.print_interrupted("no file was changed");
+            return Err(ExitCode::FAILURE);
+        }
         Err(e) => {
             eprintln!("error: {e}");
             return Err(ExitCode::from(exit::INSUFFICIENT_CRITICAL_DATA));
@@ -464,8 +528,8 @@ fn outcome_code(outcome: Outcome) -> u8 {
     }
 }
 
-fn verify(check: &CheckArgs) -> ExitCode {
-    let (result, report) = match load_and_verify(check) {
+fn verify(check: &CheckArgs, par2: PathBuf, extra: Vec<PathBuf>, watcher: &Watcher) -> ExitCode {
+    let (result, report) = match load_and_verify(check, par2, extra, watcher) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -474,16 +538,22 @@ fn verify(check: &CheckArgs) -> ExitCode {
         print_conclusion(&report, outcome);
     }
     if check.purge && outcome == Outcome::AllCorrect {
-        if let Err(code) = purge(&result, &[], check.common.quiet) {
+        if let Err(code) = purge(&result, &[], &check.common, watcher) {
             return code;
         }
     }
     ExitCode::from(outcome_code(outcome))
 }
 
-fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
+fn repair(
+    check: &CheckArgs,
+    in_place: bool,
+    par2: PathBuf,
+    extra: Vec<PathBuf>,
+    watcher: &Watcher,
+) -> ExitCode {
     let common = &check.common;
-    let (result, report) = match load_and_verify(check) {
+    let (result, report) = match load_and_verify(check, par2, extra, watcher) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -493,7 +563,7 @@ fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
     }
     if outcome == Outcome::AllCorrect {
         if check.purge {
-            if let Err(code) = purge(&result, &[], common.quiet) {
+            if let Err(code) = purge(&result, &[], common, watcher) {
                 return code;
             }
         }
@@ -511,7 +581,7 @@ fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
         memory_limit: common.memory_limit(),
         in_place,
     };
-    match repair_set(&result, set, &report, &options, &Job::new()) {
+    match watcher.run(|job| repair_set(&result, set, &report, &options, job)) {
         Ok(done) => {
             if common.quiet == 0 {
                 if done.slices_recomputed > 0 {
@@ -545,11 +615,15 @@ fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
             if check.purge {
                 let backups: Vec<PathBuf> =
                     done.files.iter().filter_map(|f| f.backup.clone()).collect();
-                if let Err(code) = purge(&result, &backups, common.quiet) {
+                if let Err(code) = purge(&result, &backups, common, watcher) {
                     return code;
                 }
             }
             ExitCode::SUCCESS
+        }
+        Err(RepairError::Cancelled) => {
+            common.print_interrupted("no file was changed");
+            ExitCode::FAILURE
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -563,13 +637,23 @@ fn repair(check: &CheckArgs, in_place: bool) -> ExitCode {
     }
 }
 
-/// Deletes the PAR2 files that were loaded and the given backups (`-p`).
-fn purge(result: &LoadResult, backups: &[PathBuf], quiet: u8) -> Result<(), ExitCode> {
+/// Deletes the PAR2 files that were loaded and the given backups (`-p`), unless
+/// Ctrl-C was pressed before this point.
+fn purge(
+    result: &LoadResult,
+    backups: &[PathBuf],
+    common: &Common,
+    watcher: &Watcher,
+) -> Result<(), ExitCode> {
+    if watcher.interrupted() {
+        common.print_interrupted("the PAR2 files were not deleted");
+        return Ok(());
+    }
     let par2 = result.sources.iter().filter_map(|s| s.path.clone());
     for path in par2.chain(backups.iter().cloned()) {
         match std::fs::remove_file(&path) {
             Ok(()) => {
-                if quiet == 0 {
+                if common.quiet == 0 {
                     println!("Deleted \"{}\".", path.display());
                 }
             }

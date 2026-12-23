@@ -29,8 +29,7 @@ par2cmdline and par2cmdline-turbo.
 three lines that pick an AVX2 build of the safe encoder kernel at run time. Building
 with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
 
-Next: progress reporting and cancellation in the library, for integrations. PAR3
-will follow once its specification is final.
+PAR3 will follow once its specification is final.
 
 ## Layout
 
@@ -115,7 +114,7 @@ The options follow par2cmdline (`oxipar <command> --help` lists them all):
 | `-B` | all | Base directory of the stored names |
 | `-m` | all | Memory for recovery data and input buffers in MiB (default: 1024, less on machines short of memory); more passes if needed |
 | `-t` | all | Threads |
-| `-q`, `-v` | all | Less (`-q`: conclusion only, `-q -q`: nothing) or more output |
+| `-q`, `-v` | all | Less (`-q`: conclusion only and no progress bar, `-q -q`: nothing) or more output |
 | `-p` | verify, repair | When no damage remains, delete the PAR2 files and the backups made |
 | `-O` | verify, repair | Use extra files only if they are whole copies (rename-only) |
 | `-i` | repair | Replace damaged files without a backup |
@@ -129,6 +128,22 @@ changes by tens of percent at most, with no clear trend (see
 swap can make it several times slower. On hard disks, a higher `-m`
 can help, because it means fewer seeks. Reading and hashing need some memory on top of
 the limit, a few slices' worth: it shows when slices are tens of megabytes.
+
+Long operations show their progress, one bar per stage, with an estimate of the time
+left in that stage:
+
+```text
+Computing   41% [=====         ]  30.0 of 73.0 GiB  102 MiB/s  7:11 left
+```
+
+The bar goes to standard error, and only when that is a terminal. `-q` hides it.
+
+Ctrl-C stops the work and cleans up: `create` deletes the files it was writing, and
+`repair` its temporary files, leaving the damaged files and the PAR2 files as they
+were, with `-i` and `-p` too. Once the repaired files are being moved into place, the
+repair finishes instead (but `-p` then deletes nothing). A second Ctrl-C exits at
+once, and can leave an incomplete set or files called `name.oxipar-tmp` behind, which
+can be deleted.
 
 By default, creation uses one thread per physical core and verification one per
 logical CPU. For the same files and options, every file oxipar writes is
@@ -166,6 +181,9 @@ par2cmdline:
 | 4 | Critical packets missing (no Main packet or file descriptions) |
 | 5 | Repair was attempted and failed |
 | 6 | I/O error while creating or repairing |
+
+Interrupted with Ctrl-C, a command ends as any other interrupted program, which a
+shell shows as 130 (on Windows, the exit code is 130).
 
 Differences from `par2 verify`:
 

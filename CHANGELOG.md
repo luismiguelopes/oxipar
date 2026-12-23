@@ -23,6 +23,10 @@ tool and the `oxipar-core` library share one version number.
 
 ### Added
 
+- A progress bar for `create`, `verify` and `repair`, with an estimate of the time
+  left in each stage. Only when standard error is a terminal, and not with `-q`.
+- Ctrl-C cleans up: no partial recovery files or temporary files are left behind, and
+  no original file is touched. A second Ctrl-C exits at once.
 - `oxipar-core`: progress and cancellation with `Job`. Another thread can read the
   current stage and its progress, or cancel; the operation then removes the files it
   created and leaves the others as they were.

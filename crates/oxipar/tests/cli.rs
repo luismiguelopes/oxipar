@@ -480,3 +480,160 @@ fn memory_limit_gives_the_same_files() {
     assert!(out.status.success(), "{}", stdout(&out));
     assert!(std::fs::read(dir.join("big.bin")).unwrap() == big);
 }
+
+/// Data that does not repeat, enough to keep the program busy for a while: 24 MB, or
+/// 1 MB for the much slower debug build.
+fn write_big_file(path: &Path) {
+    let words = if cfg!(debug_assertions) {
+        125_000
+    } else {
+        3_000_000
+    };
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let data: Vec<u8> = (0..words)
+        .flat_map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s.to_le_bytes()
+        })
+        .collect();
+    std::fs::write(path, data).unwrap();
+}
+
+#[test]
+fn no_progress_when_stderr_is_not_a_terminal() {
+    let tmp = TempDir::with_basic_inputs("no-bar");
+    write_big_file(&tmp.path().join("big"));
+    let args = ["create", "-t", "1", "-r", "20", "set", "big"];
+    let out = oxipar(tmp.path(), &args);
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+/// Every file under `dir`.
+#[cfg(unix)]
+fn contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    names_in(dir)
+        .into_iter()
+        .filter(|n| dir.join(n).is_file())
+        .map(|n| (n.clone(), std::fs::read(dir.join(&n)).unwrap()))
+        .collect()
+}
+
+/// Runs oxipar and presses Ctrl-C after `ms` milliseconds. Returns whether it was
+/// interrupted; if not, it had already succeeded.
+#[cfg(unix)]
+fn interrupt_after(dir: &Path, args: &[&str], ms: u64) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = Command::new(BIN)
+        .current_dir(dir)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+    let _ = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .output();
+    let status = child.wait().unwrap();
+    if status.success() {
+        return false;
+    }
+    assert_eq!(status.signal(), Some(2), "{status:?} after {ms} ms");
+    true
+}
+
+/// Delays that go from the very start to past the end of the command, whatever the
+/// speed of the machine: they stop growing once the command is no longer interrupted.
+#[cfg(unix)]
+fn interrupt_at_many_points(mut run: impl FnMut(u64) -> bool) {
+    let mut interrupted = 0;
+    let mut ms = 5;
+    while run(ms) {
+        interrupted += 1;
+        ms += 5 + ms / 3;
+    }
+    assert!(interrupted > 2, "only {interrupted} interrupted");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_while_creating_leaves_only_the_inputs() {
+    let tmp = TempDir::with_basic_inputs("ctrl-c-create");
+    let dir = tmp.path();
+    write_big_file(&dir.join("big"));
+    let before = contents(dir);
+    let args = [
+        "create",
+        "-q",
+        "-t",
+        "1",
+        "-r",
+        if cfg!(debug_assertions) { "5" } else { "50" },
+        "-m",
+        "4",
+        "set",
+        "big",
+    ];
+    interrupt_at_many_points(|ms| {
+        let interrupted = interrupt_after(dir, &args, ms);
+        if interrupted {
+            // Interrupted after the last stage, the set is complete.
+            let verified = oxipar(dir, &["verify", "-q", "set.par2"]).status.success();
+            assert!(contents(dir) == before || verified, "after {ms} ms");
+            for name in names_in(dir).iter().filter(|n| n.contains(".par2")) {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        interrupted
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_while_repairing_in_place_never_loses_data() {
+    let tmp = TempDir::with_basic_inputs("ctrl-c-repair");
+    let dir = tmp.path();
+    write_big_file(&dir.join("big"));
+    let out = oxipar(
+        dir,
+        &["create", "-q", "-r", "20", "set", "big", "small.txt"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let original = std::fs::read(dir.join("big")).unwrap();
+    let mut damaged = original.clone();
+    for i in 0..300 {
+        damaged[i * 3000] ^= 1;
+    }
+    std::fs::write(dir.join("big"), &damaged).unwrap();
+    std::fs::rename(dir.join("small.txt"), dir.join("renamed")).unwrap();
+    let before = contents(dir);
+    let small = &before["renamed"];
+    let args = [
+        "repair", "-i", "-p", "-t", "1", "-m", "4", "set.par2", "renamed",
+    ];
+    interrupt_at_many_points(|ms| {
+        let interrupted = interrupt_after(dir, &args, ms);
+        let after = contents(dir);
+        if after != before {
+            // Too late to stop: everything is repaired, and nothing else is left.
+            assert!(after["big"] == original, "after {ms} ms");
+            assert!(after["small.txt"] == *small, "after {ms} ms");
+            assert!(
+                !after.keys().any(|n| n.contains("oxipar-tmp")),
+                "after {ms} ms"
+            );
+        }
+        if interrupted {
+            for name in after.keys() {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            for (name, data) in &before {
+                std::fs::write(dir.join(name), data).unwrap();
+            }
+        }
+        interrupted
+    });
+}

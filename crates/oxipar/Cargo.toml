@@ -23,6 +23,7 @@ simd = ["oxipar-core/simd"]
 [dependencies]
 oxipar-core.workspace = true
 clap.workspace = true
+signal-hook.workspace = true
 
 [lints]
 workspace = true
