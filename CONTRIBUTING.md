@@ -36,6 +36,26 @@ cargo +nightly fuzz run parse_packets
 (and par2cmdline-turbo or ParPar, when installed). See
 [docs/performance.md](docs/performance.md).
 
+## Issues and pull requests
+
+- Every change goes through a pull request, the maintainer's included. Nothing is
+  pushed directly to `main`.
+- Open an issue first for new features, changes in behaviour, and anything that needs
+  a decision. A small fix can go straight to a pull request.
+- One subject per pull request, linked to its issue (`Closes #123`).
+- It is merged once CI is green. The macOS arm64 job sometimes fails after 15 minutes
+  because GitHub has no free machine ("The job was not acquired by Runner"): that is
+  not a test failure, and the job only needs to be run again.
+
+## Releasing (maintainer)
+
+1. A pull request with the version in `Cargo.toml` (twice) and `Cargo.lock`, and the
+   `Unreleased` section of the changelog renamed to the version, with its link.
+2. After merging, push the tag `vX.Y.Z`: `release.yml` builds the binaries and creates
+   a draft release.
+3. Check the draft and publish it: `homebrew.yml` then updates the Homebrew tap.
+4. `cargo publish --workspace`.
+
 ## Guidelines
 
 - Compatibility with par2cmdline comes first: for the same files and options,
