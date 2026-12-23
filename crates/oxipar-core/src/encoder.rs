@@ -451,6 +451,15 @@ impl Engine {
     }
 }
 
+/// Leaves no thread behind when the work is given up.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+    }
+}
+
 /// Bytes of outputs that [`Outputs::get`] converts at a time (at least one output).
 const OUTPUT_CACHE_BYTES: usize = 8 << 20;
 

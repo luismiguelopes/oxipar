@@ -11,7 +11,7 @@ use std::error::Error;
 use std::fs;
 
 use oxipar_core::{
-    CreateOptions, Outcome, Redundancy, RepairOptions, Slicing, VerifyOptions, create_set,
+    CreateOptions, Job, Outcome, Redundancy, RepairOptions, Slicing, VerifyOptions, create_set,
     load_with_volumes, repair_set, verify_set,
 };
 
@@ -39,7 +39,7 @@ fn run(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
         ..CreateOptions::default()
     };
     let index = dir.join("example.par2");
-    let created = create_set(&index, &[a.clone(), b.clone()], &options)?;
+    let created = create_set(&index, &[a.clone(), b.clone()], &options, &Job::new())?;
     println!("created {}", created.index_path.display());
     for (path, plan) in &created.volumes {
         println!(
@@ -55,13 +55,13 @@ fn run(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
     fs::write(&a, &damaged)?;
 
     // 3. Verify: load the index and its volumes, then search the files.
-    let loaded = load_with_volumes(&index)?;
+    let loaded = load_with_volumes(&index, &Job::new())?;
     let set = loaded.primary_set().ok_or("no recovery set found")?;
     let verify_options = VerifyOptions {
         base_dir: dir.to_path_buf(),
         ..VerifyOptions::default()
     };
-    let report = verify_set(set, &verify_options)?;
+    let report = verify_set(set, &verify_options, &Job::new())?;
     for file in &report.files {
         println!("  {}: {:?}", file.name, file.status);
     }
@@ -75,7 +75,13 @@ fn run(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
 
     // 4. Repair. The damaged file is kept as a.bin.1.
     if report.outcome() == Outcome::RepairPossible {
-        let repaired = repair_set(&loaded, set, &report, &RepairOptions::default())?;
+        let repaired = repair_set(
+            &loaded,
+            set,
+            &report,
+            &RepairOptions::default(),
+            &Job::new(),
+        )?;
         for file in &repaired.files {
             println!("  {}: {:?}", file.name, file.action);
         }

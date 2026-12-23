@@ -8,7 +8,7 @@
 //! ```no_run
 //! use std::path::{Path, PathBuf};
 //! use oxipar_core::{
-//!     CreateOptions, Outcome, Redundancy, RepairOptions, VerifyOptions, create_set,
+//!     CreateOptions, Job, Outcome, Redundancy, RepairOptions, VerifyOptions, create_set,
 //!     load_with_volumes, repair_set, verify_set,
 //! };
 //!
@@ -18,18 +18,19 @@
 //!     redundancy: Redundancy::Percent(10),
 //!     ..CreateOptions::default()
 //! };
-//! create_set(Path::new("archive.par2"), &[PathBuf::from("data.bin")], &options)?;
+//! let job = Job::new(); // to follow or cancel the work from another thread
+//! create_set(Path::new("archive.par2"), &[PathBuf::from("data.bin")], &options, &job)?;
 //!
 //! // Later: load the set, verify the files, and repair them if needed.
-//! let loaded = load_with_volumes("archive.par2")?;
+//! let loaded = load_with_volumes("archive.par2", &job)?;
 //! for issue in &loaded.issues {
 //!     eprintln!("{} @ {}: {}", loaded.source_name(issue.source), issue.offset, issue.kind);
 //! }
 //! let set = loaded.primary_set().ok_or("no recovery set found")?;
 //! let options = VerifyOptions { base_dir: ".".into(), ..VerifyOptions::default() };
-//! let report = verify_set(set, &options)?;
+//! let report = verify_set(set, &options, &job)?;
 //! if report.outcome() == Outcome::RepairPossible {
-//!     repair_set(&loaded, set, &report, &RepairOptions::default())?;
+//!     repair_set(&loaded, set, &report, &RepairOptions::default(), &job)?;
 //! }
 //! # Ok(())
 //! # }
@@ -46,6 +47,8 @@
 //! - Verification: [`verify_set`] searches the files, and any extra files, for
 //!   slices at any offset and returns a [`VerifyReport`].
 //! - Repair: [`repair_set`] rebuilds damaged and missing files from that report.
+//! - Progress and cancellation: every operation takes a [`Job`], which another thread
+//!   can use to follow it or stop it. Use `&Job::new()` when neither is needed.
 //! - Building blocks: the packet format ([`packet`], [`body`], [`scanner`]). The
 //!   Reed-Solomon encoder and the hashing are internal.
 //!
@@ -73,6 +76,7 @@ mod error;
 mod gf16;
 pub mod hash;
 mod hashing;
+pub mod job;
 pub mod packet;
 mod recovery;
 pub mod repair;
@@ -93,6 +97,7 @@ pub use create::{
 };
 pub use error::Error;
 pub use hash::{FileId, Md5Hash, RecoverySetId};
+pub use job::{Job, Progress, Stage, Unit};
 pub use packet::{PacketHeader, PacketType};
 pub use recovery::{PlanError, VolumePlan, VolumeScheme};
 pub use repair::{

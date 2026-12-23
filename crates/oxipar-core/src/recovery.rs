@@ -240,7 +240,7 @@ pub(crate) fn write_volume<W: Write>(
     mut out: W,
     set: &IndexSet,
     exponents: &[u32],
-    mut data: impl FnMut(usize, &mut Vec<u8>),
+    mut data: impl FnMut(usize, &mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Vec<u64>> {
     let mut packets = set.packets();
     let creator = packets.pop().unwrap_or_default();
@@ -257,7 +257,7 @@ pub(crate) fn write_volume<W: Write>(
         let total = copies * critical.len();
         let mut buf = Vec::new();
         for (j, &exponent) in exponents.iter().enumerate() {
-            data(j, &mut buf);
+            data(j, &mut buf)?;
             offsets.push(position);
             let packet = recovery_packet(set.set_id, exponent, &buf);
             emit(&mut out, &mut position, &packet)?;

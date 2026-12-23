@@ -9,6 +9,9 @@ tool and the `oxipar-core` library share one version number.
 
 ### Changed (library, breaking)
 
+- `create_set`, `verify_set`, `repair_set`, `load_files` and `load_with_volumes` take
+  a `&Job` as their last argument. Pass `&Job::new()` when it is not needed.
+- The error types have a `Cancelled` variant.
 - Report structs and most error and status enums are `#[non_exhaustive]`, so that they
   can grow without breaking callers.
 - The encoder, GF(2^16) arithmetic, hashing and volume layout modules are private:
@@ -20,6 +23,9 @@ tool and the `oxipar-core` library share one version number.
 
 ### Added
 
+- `oxipar-core`: progress and cancellation with `Job`. Another thread can read the
+  current stage and its progress, or cancel; the operation then removes the files it
+  created and leaves the others as they were.
 - `SourceInfo::path`: the real path of a loaded file.
 
 ### Fixed

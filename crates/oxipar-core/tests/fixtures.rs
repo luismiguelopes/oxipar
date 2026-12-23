@@ -8,13 +8,13 @@ use std::io::{Read, Seek, SeekFrom};
 use common::{BASIC_FILES, fixture, fixture_bytes};
 use oxipar_core::hash::md5;
 use oxipar_core::{
-    FileId, RecoverySet, discover_volumes, load_files, load_with_volumes, split_par2_name,
+    FileId, Job, RecoverySet, discover_volumes, load_files, load_with_volumes, split_par2_name,
 };
 
 const CREATOR: &str = "Created by par2cmdline version 2.0.0.";
 
 fn basic_set() -> (oxipar_core::LoadResult, RecoverySet) {
-    let result = load_with_volumes(fixture("basic/basic.par2")).unwrap();
+    let result = load_with_volumes(fixture("basic/basic.par2"), &Job::new()).unwrap();
     let set = result.primary_set().unwrap().clone();
     (result, set)
 }
@@ -133,7 +133,7 @@ fn recovery_slices_point_at_their_data() {
 
 #[test]
 fn index_file_alone_has_no_recovery_slices() {
-    let result = load_files(&[fixture(BASIC_FILES[0])]).unwrap();
+    let result = load_files(&[fixture(BASIC_FILES[0])], &Job::new()).unwrap();
     let set = result.primary_set().unwrap();
     assert!(set.recovery_slices.is_empty());
     assert_eq!(set.files.len(), 3);
@@ -143,7 +143,7 @@ fn index_file_alone_has_no_recovery_slices() {
 #[test]
 fn each_volume_alone_is_self_describing() {
     for rel in &BASIC_FILES[1..] {
-        let result = load_files(&[fixture(rel)]).unwrap();
+        let result = load_files(&[fixture(rel)], &Job::new()).unwrap();
         let set = result.primary_set().unwrap();
         assert!(set.main.is_some(), "{rel}");
         assert_eq!(set.files.len(), 3, "{rel}");
@@ -153,7 +153,7 @@ fn each_volume_alone_is_self_describing() {
 
 #[test]
 fn par2cmdline_drops_empty_files() {
-    let result = load_with_volumes(fixture("withempty/withempty.par2")).unwrap();
+    let result = load_with_volumes(fixture("withempty/withempty.par2"), &Job::new()).unwrap();
     assert!(result.issues.is_empty());
     let set = result.primary_set().unwrap();
     let main = set.main.as_ref().unwrap();
@@ -184,7 +184,7 @@ fn file_ids_in_main_have_descriptions() {
 
 #[test]
 fn unicode_names_from_par2cmdline() {
-    let result = load_with_volumes(fixture("unicode/unicode.par2")).unwrap();
+    let result = load_with_volumes(fixture("unicode/unicode.par2"), &Job::new()).unwrap();
     assert!(result.issues.is_empty(), "{:?}", result.issues);
     let set = result.primary_set().unwrap();
     let mut names: Vec<String> = set

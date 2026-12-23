@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxipar_core::{
-    CreateOptions, Outcome, Redundancy, RepairAction, RepairError, RepairOptions, RepairReport,
-    Slicing, VerifyOptions, VerifyReport, create_set, load_with_volumes, repair_set, verify_set,
+    CreateOptions, Job, Outcome, Redundancy, RepairAction, RepairError, RepairOptions,
+    RepairReport, Slicing, VerifyOptions, VerifyReport, create_set, load_with_volumes, repair_set,
+    verify_set,
 };
 
 const SLICE: u64 = 1024;
@@ -74,12 +75,12 @@ fn make_set(tag: &str, recovery: u32) -> TempDir {
         redundancy: Redundancy::Count(recovery),
         ..CreateOptions::default()
     };
-    create_set(&tmp.path().join("set.par2"), &paths, &options).unwrap();
+    create_set(&tmp.path().join("set.par2"), &paths, &options, &Job::new()).unwrap();
     tmp
 }
 
 fn verify(dir: &Path, extra: &[&str]) -> VerifyReport {
-    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
     let set = loaded.primary_set().unwrap();
     let options = VerifyOptions {
         base_dir: dir.to_path_buf(),
@@ -87,11 +88,11 @@ fn verify(dir: &Path, extra: &[&str]) -> VerifyReport {
         threads: Some(2),
         ..VerifyOptions::default()
     };
-    verify_set(set, &options).unwrap()
+    verify_set(set, &options, &Job::new()).unwrap()
 }
 
 fn repair(dir: &Path, extra: &[&str]) -> Result<RepairReport, RepairError> {
-    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
     let set = loaded.primary_set().unwrap();
     let report = verify(dir, extra);
     repair_set(
@@ -102,6 +103,7 @@ fn repair(dir: &Path, extra: &[&str]) -> Result<RepairReport, RepairError> {
             threads: Some(3),
             ..RepairOptions::default()
         },
+        &Job::new(),
     )
 }
 
@@ -398,7 +400,7 @@ fn memory_limited_passes_repair_the_same() {
         corrupt(&dir.join("a.bin"), 0, 1); // slice 0
         corrupt(&dir.join("a.bin"), 10 * 1024 + 299, 1); // the short last slice
         corrupt(&dir.join("dir/c.txt"), 3, 1);
-        let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+        let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
         let set = loaded.primary_set().unwrap();
         let report = verify(dir, &[]);
         let options = RepairOptions {
@@ -406,7 +408,7 @@ fn memory_limited_passes_repair_the_same() {
             memory_limit: Some(limit),
             ..RepairOptions::default()
         };
-        let done = repair_set(&loaded, set, &report, &options).unwrap();
+        let done = repair_set(&loaded, set, &report, &options, &Job::new()).unwrap();
         assert_eq!(done.slices_recomputed, 6, "limit {limit}");
         assert_intact(dir);
     }
@@ -418,14 +420,14 @@ fn in_place_repair_keeps_no_backup() {
     let dir = tmp.path();
     corrupt(&dir.join("a.bin"), 10, 1);
     fs::remove_file(dir.join("b.bin")).unwrap();
-    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
     let set = loaded.primary_set().unwrap();
     let report = verify(dir, &[]);
     let options = RepairOptions {
         in_place: true,
         ..RepairOptions::default()
     };
-    let done = repair_set(&loaded, set, &report, &options).unwrap();
+    let done = repair_set(&loaded, set, &report, &options, &Job::new()).unwrap();
     assert!(done.files.iter().all(|f| f.backup.is_none()));
     assert!(!dir.join("a.bin.1").exists());
     assert_intact(dir);
@@ -441,12 +443,19 @@ fn existing_temporary_names_are_left_alone() {
     let before = walk(dir).len();
 
     // A repair that fails half way: b.bin changes after the verification.
-    let loaded = load_with_volumes(dir.join("set.par2")).unwrap();
+    let loaded = load_with_volumes(dir.join("set.par2"), &Job::new()).unwrap();
     let report = verify(dir, &[]);
     let b = fs::read(dir.join("b.bin")).unwrap();
     fs::write(dir.join("b.bin"), b"").unwrap();
     let set = loaded.primary_set().unwrap();
-    let error = repair_set(&loaded, set, &report, &RepairOptions::default()).unwrap_err();
+    let error = repair_set(
+        &loaded,
+        set,
+        &report,
+        &RepairOptions::default(),
+        &Job::new(),
+    )
+    .unwrap_err();
     assert!(matches!(error, RepairError::Io { .. }), "{error}");
     fs::write(dir.join("b.bin"), b).unwrap();
     assert_eq!(fs::read(&user).unwrap(), b"not ours");

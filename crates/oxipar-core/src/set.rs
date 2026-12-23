@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
 use crate::error::Error;
 use crate::hash::{FileId, RecoverySetId};
+use crate::job::{CountingReader, Job, Share, Stage};
 use crate::packet::PacketType;
 use crate::scanner::{PacketBody, PacketDefect, PacketScanner, RecoverySliceRef, ScanEvent};
 
@@ -378,18 +379,23 @@ impl SetLoader {
 /// Loads `path` together with the recovery volumes next to it.
 ///
 /// See [`crate::discover_volumes`] for how volumes are found.
-pub fn load_with_volumes(path: impl AsRef<Path>) -> Result<LoadResult, Error> {
-    load_files(&crate::discover_volumes(path.as_ref())?)
+pub fn load_with_volumes(path: impl AsRef<Path>, job: &Job) -> Result<LoadResult, Error> {
+    load_files(&crate::discover_volumes(path.as_ref())?, job)
 }
 
 /// Loads exactly the given files, in order.
-pub fn load_files<P: AsRef<Path>>(paths: &[P]) -> Result<LoadResult, Error> {
+pub fn load_files<P: AsRef<Path>>(paths: &[P], job: &Job) -> Result<LoadResult, Error> {
     // Scan the files in parallel, then add their packets in the order given, so the
     // result does not depend on timing.
     let paths: Vec<&Path> = paths.iter().map(AsRef::as_ref).collect();
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .clamp(1, paths.len().max(1));
+    let sizes: Vec<u64> = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+        .collect();
+    let meter = job.begin(Stage::Loading, sizes.iter().sum())?;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<std::sync::Mutex<Option<Result<Scanned, Error>>>> =
         paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
@@ -399,7 +405,7 @@ pub fn load_files<P: AsRef<Path>>(paths: &[P]) -> Result<LoadResult, Error> {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(path) = paths.get(i) else { break };
-                    let scanned = scan_file(path);
+                    let scanned = scan_file(path, meter.share(sizes[i]));
                     if let Ok(mut slot) = slots[i].lock() {
                         *slot = Some(scanned);
                     }
@@ -407,6 +413,7 @@ pub fn load_files<P: AsRef<Path>>(paths: &[P]) -> Result<LoadResult, Error> {
             });
         }
     });
+    meter.check()?;
     let mut loader = SetLoader::new();
     for (path, slot) in paths.iter().zip(slots) {
         let name = path.display().to_string();
@@ -428,6 +435,7 @@ pub fn load_files<P: AsRef<Path>>(paths: &[P]) -> Result<LoadResult, Error> {
             loader.absorb(source, event);
         }
     }
+    meter.finish()?;
     Ok(loader.finish())
 }
 
@@ -438,14 +446,21 @@ struct Scanned {
     events: Vec<ScanEvent>,
 }
 
-fn scan_file(path: &Path) -> Result<Scanned, Error> {
+fn scan_file(path: &Path, share: Share<'_>) -> Result<Scanned, Error> {
     let name = path.display().to_string();
     let file = File::open(path).map_err(|e| Error::io(&name, e))?;
-    let scanner = PacketScanner::new(file).map_err(|e| Error::io(&name, e))?;
+    let reader = CountingReader {
+        reader: file,
+        share,
+        position: 0,
+    };
+    let mut scanner = PacketScanner::new(reader).map_err(|e| Error::io(&name, e))?;
     let len = scanner.stream_len();
     let events = scanner
+        .by_ref()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| Error::io(&name, e))?;
+    scanner.into_inner().share.complete();
     Ok(Scanned { len, events })
 }
 
