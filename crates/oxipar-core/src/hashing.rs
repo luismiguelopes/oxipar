@@ -1,5 +1,4 @@
-//! Hashing of input files: everything the File Description and IFSC packets need,
-//! computed in a single pass over the data.
+//! Hashing of input files: everything the File Description and IFSC packets need.
 
 use std::collections::HashMap;
 #[cfg(test)]
@@ -35,7 +34,9 @@ pub struct FileHashes {
     pub slices: Vec<SliceChecksum>,
 }
 
-/// Incremental hasher: feed the file contents in any number of pieces.
+/// Every hash of a file in one sequential pass: the reference that the tests compare
+/// the pools with. Feed the file contents in any number of pieces.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct FileHasher {
     slice_size: u64,
@@ -49,6 +50,7 @@ pub struct FileHasher {
     slices: Vec<SliceChecksum>,
 }
 
+#[cfg(test)]
 impl FileHasher {
     /// Creates a hasher for the given slice size, which must be non-zero.
     pub fn new(slice_size: u64) -> Self {
@@ -137,17 +139,22 @@ pub fn hash_reader<R: Read>(mut reader: R, slice_size: u64) -> io::Result<FileHa
 
 /// Checksums of one slice of data, zero-padded to `slice_size`.
 pub fn slice_checksum(data: &[u8], slice_size: u64) -> SliceChecksum {
-    let mut hasher = FileHasher::new(slice_size);
-    hasher.update(&data[..data.len().min(slice_size as usize)]);
-    hasher
-        .finish()
-        .slices
-        .first()
-        .copied()
-        .unwrap_or(SliceChecksum {
-            md5: Md5Hash::default(),
-            crc32: 0,
-        })
+    let data = &data[..data.len().min(slice_size as usize)];
+    let mut md5 = Md5::new();
+    let mut crc = crc32fast::Hasher::new();
+    md5.update(data);
+    crc.update(data);
+    let mut missing = slice_size - data.len() as u64;
+    while missing > 0 {
+        let n = missing.min(ZEROS.len() as u64) as usize;
+        md5.update(&ZEROS[..n]);
+        crc.update(&ZEROS[..n]);
+        missing -= n as u64;
+    }
+    SliceChecksum {
+        md5: Md5Hash(md5.finalize().into()),
+        crc32: crc.finalize(),
+    }
 }
 
 /// MD5 of a whole file and of its first 16 KiB, without the per-slice work.
@@ -476,5 +483,14 @@ mod tests {
         let c = slice_checksum(b"abc", 8);
         assert_eq!(c.md5, md5(b"abc\0\0\0\0\0"));
         assert_eq!(c.crc32, crc32fast::hash(b"abc\0\0\0\0\0"));
+
+        // Full slices, and padding longer than the block of zeros.
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 256) as u8).collect();
+        for len in [1, 5_903, 5_904, 5_905, 9_999, 10_000] {
+            let c = slice_checksum(&data[..len], 10_000);
+            let full = padded(&data[..len], 10_000);
+            assert_eq!(c.md5, md5(&full), "{len} bytes");
+            assert_eq!(c.crc32, crc32fast::hash(&full), "{len} bytes");
+        }
     }
 }

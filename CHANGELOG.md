@@ -7,6 +7,11 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Changed
+
+- `create` uses less CPU time: it no longer computes a second MD5 of every slice that
+  was never used. The files it writes are the same.
+
 ## [0.2.0] - 2026-12-23
 
 ### Changed (library, breaking)
