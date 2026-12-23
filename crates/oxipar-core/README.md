@@ -9,7 +9,7 @@ command-line tool.
   same files and options, the sets it writes are byte-identical to par2cmdline's
   (except for the Creator packet), and verification reaches the same verdicts.
 - Fast: a multi-threaded, cache-blocked Reed-Solomon encoder over GF(2^16), with an
-  AVX2 build chosen at run time.
+  AVX2 build chosen at run time and a NEON kernel for Apple silicon.
 - Built for damaged input: packets are found wherever they are, every packet's MD5
   is checked, and slices are found at any offset, in renamed or shifted copies.
 - Progress and cancellation: every operation takes a `Job`, a handle that another
@@ -48,7 +48,8 @@ A complete example: [`examples/roundtrip.rs`](https://github.com/luismiguelopes/
 ## Features
 
 - `simd` (default): picks an AVX2 build of the encoder kernel at run time on
-  x86-64. This is the only `unsafe` code in the crate (three lines in one module).
+  x86-64, and a NEON kernel on Apple silicon. This is the only `unsafe` code in the
+  crate (two calls in one module).
   Without it the crate is built with `forbid(unsafe_code)`.
 
 ## Minimum Rust version
