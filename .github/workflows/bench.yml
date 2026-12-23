@@ -8,6 +8,11 @@ name: Benchmarks
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "full: creation and repair; diagnose: hashing against parity, about 2 minutes"
+        type: choice
+        options: [full, diagnose]
+        default: full
       sizes:
         description: "Input sizes in MiB for the creation benchmark"
         default: "100 512"
@@ -50,14 +55,12 @@ jobs:
       # par2cmdline 2.0.0 as users get it: Homebrew on macOS (built without
       # OpenMP, so single-threaded), and on Linux built from the v2.0.0 tag with
       # GCC and OpenMP, as in the CI cross-validation job.
+      # The diagnosis does not use it.
       - name: par2cmdline 2.0.0 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install par2
-          mkdir -p "$RUNNER_TEMP/bin"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        if: runner.os == 'macOS' && inputs.mode == 'full'
+        run: brew install par2
       - name: par2cmdline 2.0.0 (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && inputs.mode == 'full'
         env:
           PAR2_COMMIT: 747d1a441cf7ded97bd26ab9db06cb0909f8f2d8
         run: |
@@ -69,7 +72,6 @@ jobs:
           cmake --build build -j "$(nproc)"
           mkdir -p "$RUNNER_TEMP/bin"
           cp build/par2 "$RUNNER_TEMP/bin/"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       # The official release binary, checked against its SHA-256.
       - name: par2cmdline-turbo
@@ -82,6 +84,8 @@ jobs:
             "https://github.com/animetosho/par2cmdline-turbo/releases/download/v$TURBO_VERSION/$zip"
           echo "$TURBO_SHA256  $RUNNER_TEMP/$zip" | shasum -a 256 -c -
           unzip -q -d "$RUNNER_TEMP/turbo" "$RUNNER_TEMP/$zip"
+          mkdir -p "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           install -m 755 "$RUNNER_TEMP/turbo/par2" "$RUNNER_TEMP/bin/par2cmdline-turbo"
 
       - name: Machine and tools
@@ -98,7 +102,7 @@ jobs:
               free -g | sed -n 2p
             fi
             rustc --version
-            par2 --version 2>&1 | head -n 1
+            if command -v par2 >/dev/null; then par2 --version 2>&1 | head -n 1; fi
             par2cmdline-turbo --version 2>&1 | head -n 1
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -106,7 +110,15 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p oxipar
 
+      - name: Diagnosis
+        if: inputs.mode == 'diagnose'
+        run: |
+          set -o pipefail
+          scripts/bench-diagnose.sh | tee bench-diagnose.txt
+          { echo; echo "Diagnosis:"; echo '```'; cat bench-diagnose.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Creation benchmark
+        if: inputs.mode == 'full'
         env:
           SIZES: ${{ inputs.sizes }}
         run: |
@@ -115,6 +127,7 @@ jobs:
           { echo; echo "Creation (best of 3):"; echo '```'; cat bench-create.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Repair benchmark
+        if: inputs.mode == 'full'
         env:
           REPAIR_SIZE: ${{ inputs.repair_size }}
         run: |
