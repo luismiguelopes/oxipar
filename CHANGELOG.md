@@ -7,6 +7,8 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Changed (library, breaking)
 
 - `create_set`, `verify_set`, `repair_set`, `load_files` and `load_with_volumes` take
@@ -91,7 +93,8 @@ First release.
 - Memory limit for creation and repair: the work is split into passes over byte
   ranges of the slices.
 
-[Unreleased]: https://github.com/luismiguelopes/oxipar/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/luismiguelopes/oxipar/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/luismiguelopes/oxipar/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/luismiguelopes/oxipar/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/luismiguelopes/oxipar/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/luismiguelopes/oxipar/releases/tag/v0.1.0
