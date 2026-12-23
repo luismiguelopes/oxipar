@@ -7,6 +7,26 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Changed (library, breaking)
+
+- Report structs and most error and status enums are `#[non_exhaustive]`, so that they
+  can grow without breaking callers.
+- The encoder, GF(2^16) arithmetic, hashing and volume layout modules are private:
+  `encoder`, `gf16`, `hashing`, `recovery`, and with them `RecoveryEncoder`,
+  `FileHasher`, `FileHashes`, `hash_reader`, `NewFile` and `IndexSet::new`.
+- `CreateError::NotAFile` and `CreateError::InvalidOutputName` replace two uses of
+  `CreateError::InvalidName`.
+- `load_with_volumes` reads the files in parallel, like `load_files`.
+
+### Added
+
+- `SourceInfo::path`: the real path of a loaded file.
+
+### Fixed
+
+- PAR2 files whose path is not valid UTF-8 can be used for repair, and `-p` deletes
+  them.
+
 ## [0.1.2] - 2026-12-22
 
 ### Fixed

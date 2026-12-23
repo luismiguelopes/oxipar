@@ -123,6 +123,7 @@ pub enum RepairError {
 
 /// How a file was repaired.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RepairAction {
     /// Rebuilt from slices and recovery data.
     Rebuilt,
@@ -135,6 +136,7 @@ pub enum RepairAction {
 
 /// One repaired file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RepairedFile {
     /// The file's ID.
     pub file_id: FileId,
@@ -150,6 +152,7 @@ pub struct RepairedFile {
 
 /// The result of [`repair_set`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RepairReport {
     /// Exponents of the recovery slices used, ascending.
     pub recovery_slices_used: Vec<u32>,
@@ -644,7 +647,7 @@ impl Rebuild<'_> {
         let mut sums = encoder.into_outputs();
         for (k, e) in solution.exponents.iter().enumerate() {
             let loc = self.set.recovery_slices[e];
-            let path = PathBuf::from(self.loaded.source_name(loc.source));
+            let path = self.loaded.source_path(loc.source);
             let mut data = reader.read(&path, loc.slice.data_offset + start as u64, len)?;
             for (d, s) in data.iter_mut().zip(sums.get(k)) {
                 *d ^= s;

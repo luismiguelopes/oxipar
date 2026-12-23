@@ -35,15 +35,6 @@ fn encode_chunks(outputs: &mut [u16], inputs: &[u16], stride: usize, factors: &[
     encode_chunks_generic(outputs, inputs, stride, factors);
 }
 
-/// Name of the kernel build the encoder uses on this CPU: `"avx2"` (x86-64 with
-/// AVX2, `simd` feature on) or `"generic"`.
-pub fn kernel_name() -> &'static str {
-    #[cfg(feature = "simd")]
-    return crate::simd::kernel_name();
-    #[cfg(not(feature = "simd"))]
-    "generic"
-}
-
 /// Words (u16) per chunk: 256 bytes. Small enough that the 64 nibble multiples
 /// (16 KiB) fit twice in a 32 KiB L1 cache, for two hyper-threads.
 pub(crate) const WORDS: usize = 128;
@@ -505,6 +496,7 @@ impl Outputs {
     }
 
     /// Every output as a separate vector.
+    #[cfg(test)]
     fn into_vecs(mut self) -> Vec<Vec<u8>> {
         (0..self.count).map(|i| self.get(i).to_vec()).collect()
     }
@@ -519,18 +511,8 @@ impl Outputs {
 pub struct RecoveryEncoder(Engine);
 
 impl RecoveryEncoder {
-    /// Prepares an encoder for `input_slices` input slices of `slice_size` bytes,
-    /// producing one recovery slice per exponent. Uses one thread per physical core.
-    ///
-    /// Memory use is about `exponents.len() * slice_size` bytes for the outputs, plus
-    /// two batches of buffered input: 32 MiB each, or 16 slices if that is more.
-    /// [`RecoveryEncoder::finish`] needs the memory of the outputs a second time.
-    pub fn new(slice_size: usize, input_slices: usize, exponents: Vec<u32>) -> Self {
-        let threads = crate::cpus::default_threads();
-        Self::with_threads(slice_size, input_slices, exponents, threads)
-    }
-
-    /// Like [`RecoveryEncoder::new`], with an explicit thread count (at least 1).
+    /// An encoder for whole slices, with batches of the default size.
+    #[cfg(test)]
     pub fn with_threads(
         slice_size: usize,
         input_slices: usize,
@@ -573,6 +555,7 @@ impl RecoveryEncoder {
     }
 
     /// Returns `(exponent, data)` for every recovery slice.
+    #[cfg(test)]
     pub fn finish(mut self) -> Vec<(u32, Vec<u8>)> {
         let exponents = match &mut self.0.coefficients {
             Coefficients::Powers { exponents, .. } => exponents.clone(),

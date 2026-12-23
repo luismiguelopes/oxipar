@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fs::File;
 use std::io::{Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::body::{CreatorPacket, FileDescPacket, IfscPacket, MainPacket, UnicodeNamePacket};
 use crate::error::Error;
@@ -18,9 +18,12 @@ pub struct SourceId(pub usize);
 
 /// Summary of one scanned source (usually one `.par2` file).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SourceInfo {
     /// Display name given when the source was added (for files, the path).
     pub name: String,
+    /// The file, when the source is one ([`SetLoader::add_file`], [`load_files`]).
+    pub path: Option<PathBuf>,
     /// Total size of the source in bytes.
     pub len: u64,
     /// Number of valid packets found.
@@ -33,6 +36,7 @@ pub struct SourceInfo {
 
 /// A recovery slice and the source that holds its data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecoverySliceLocation {
     /// The source holding the data.
     pub source: SourceId,
@@ -42,6 +46,7 @@ pub struct RecoverySliceLocation {
 
 /// A packet that was found but not used.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PacketIssue {
     /// The source where the packet was found.
     pub source: SourceId,
@@ -55,6 +60,7 @@ pub struct PacketIssue {
 
 /// The kind of a [`PacketIssue`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum IssueKind {
     /// The packet was damaged or malformed and was ignored.
     #[error("{0}")]
@@ -70,6 +76,7 @@ pub enum IssueKind {
 
 /// A packet of an unknown type, recorded but not interpreted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnknownPacket {
     /// The source holding the packet.
     pub source: SourceId,
@@ -83,6 +90,7 @@ pub struct UnknownPacket {
 
 /// Everything known about one file of the set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileEntry {
     /// The File Description packet, if one was found.
     pub description: Option<FileDescPacket>,
@@ -105,6 +113,7 @@ impl FileEntry {
 
 /// All valid packets that share one Recovery Set ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecoverySet {
     /// The Recovery Set ID.
     pub id: RecoverySetId,
@@ -236,6 +245,7 @@ impl RecoverySet {
 
 /// The outcome of loading one or more sources.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LoadResult {
     /// Every source, indexed by [`SourceId`].
     pub sources: Vec<SourceInfo>,
@@ -257,6 +267,12 @@ impl LoadResult {
                 std::cmp::Reverse(s.id),
             )
         })
+    }
+
+    /// Path of a source: the file, or the name given for a source that is not one.
+    pub(crate) fn source_path(&self, id: SourceId) -> PathBuf {
+        let path = self.sources.get(id.0).and_then(|s| s.path.clone());
+        path.unwrap_or_else(|| PathBuf::from(self.source_name(id)))
     }
 
     /// Name of a source.
@@ -293,6 +309,7 @@ impl SetLoader {
         let scanner = PacketScanner::new(reader).map_err(|e| Error::io(&name, e))?;
         self.result.sources.push(SourceInfo {
             name: name.clone(),
+            path: None,
             len: scanner.stream_len(),
             valid_packets: 0,
             rejected_packets: 0,
@@ -311,7 +328,12 @@ impl SetLoader {
         let name = path.display().to_string();
         let file = File::open(path).map_err(|e| Error::io(&name, e))?;
         // The scanner reads in large chunks of its own: no BufReader needed.
-        self.add_reader(name, file)
+        let first = self.result.sources.len();
+        let added = self.add_reader(name, file);
+        if let Some(source) = self.result.sources.get_mut(first) {
+            source.path = Some(path.to_path_buf());
+        }
+        added
     }
 
     fn absorb(&mut self, source: SourceId, event: ScanEvent) {
@@ -357,11 +379,7 @@ impl SetLoader {
 ///
 /// See [`crate::discover_volumes`] for how volumes are found.
 pub fn load_with_volumes(path: impl AsRef<Path>) -> Result<LoadResult, Error> {
-    let mut loader = SetLoader::new();
-    for file in crate::discover_volumes(path.as_ref())? {
-        loader.add_file(file)?;
-    }
-    Ok(loader.finish())
+    load_files(&crate::discover_volumes(path.as_ref())?)
 }
 
 /// Loads exactly the given files, in order.
@@ -400,6 +418,7 @@ pub fn load_files<P: AsRef<Path>>(paths: &[P]) -> Result<LoadResult, Error> {
         let source = SourceId(loader.result.sources.len());
         loader.result.sources.push(SourceInfo {
             name,
+            path: Some(path.to_path_buf()),
             len: scanned.len,
             valid_packets: 0,
             rejected_packets: 0,
