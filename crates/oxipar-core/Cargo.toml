@@ -13,7 +13,7 @@ include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-APACHE",
 
 [features]
 default = ["simd"]
-# Run-time selection of CPU-specific kernel builds (AVX2). This is the only use of
+# CPU-specific encoder kernels: AVX2, and NEON on Apple silicon. This is the only use of
 # `unsafe` in oxipar. Without it, the crate is built with `forbid(unsafe_code)`.
 simd = []
 

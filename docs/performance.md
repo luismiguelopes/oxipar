@@ -35,16 +35,19 @@ vectorises.
   threads were about 15% slower than 4 on a 4-core/8-thread CPU.
 - **Run-time AVX2 (Phase 5b).** With the `simd` feature (default), `simd.rs` compiles
   the same kernel a second time with AVX2 enabled and calls it when the CPU has
-  AVX2. Calling that build is the only `unsafe` in oxipar. It needs `unsafe` only
+  AVX2. Calling that build needs `unsafe` only
   because running it on a CPU without AVX2 would be undefined behaviour, and the
   call is guarded by `is_x86_feature_detected!`. On aarch64, NEON is always present,
   so the generic build already uses it.
+- **NEON kernel on Apple silicon.** See "Apple silicon" below. Entering it is the other
+  `unsafe` call of oxipar, and there are no more.
 - **Hashing.** Slice MD5 and CRC32 run on up to 4 helper threads. The whole-file MD5
   stays on the main thread, because it is sequential by nature.
 
 The previous single-threaded encoder is kept for the tests (`recovery::ReferenceEncoder`). The
 fast encoder is tested against it on odd sizes, partial slices, small and large
-`R`, and 1, 3 or 8 threads, and the AVX2 build is tested against the generic one.
+`R`, and 1, 3 or 8 threads, and the AVX2 build and the NEON kernel are tested against
+the generic one.
 Output stays byte-identical to par2cmdline (Phase 4 tests).
 
 Kernel micro-benchmark (one core, i7-8569U, multiply-accumulate throughput per
@@ -83,6 +86,36 @@ oxipar is 4-10x faster than par2cmdline and within about 10% of par2cmdline-turb
 and ParPar, sometimes ahead. Repeated runs vary by about 10-20% on this laptop.
 Before Phase 5b (per-slice buffers, SSE2 only, 8 threads), 512 MiB at 10% took
 3.95 s.
+
+## Apple silicon
+
+The generic kernel reads and writes every output once per input. On an Apple M1 that made
+`create` 28-37% slower than par2cmdline-turbo at 10-20% redundancy, although the same code
+was ahead of it on a Neoverse-N2. `neon.rs` multiplies with `PMULL` (three products of
+8-bit polynomials per word, Karatsuba) and sums up to 64 inputs before it reduces them and
+touches the output.
+
+Kernel alone, 122 inputs per batch, all cores, GB/s per (input, output) pair, medians of 7
+alternating rounds on GitHub's runners:
+
+| Recovery slices | M1 (virtual, 3 cores): generic | NEON | Neoverse-N2 (4 cores): generic | NEON |
+|----------------:|-----:|---------:|---------:|---------:|
+|              20 | 15.0 | **36.5** |     24.8 | **42.2** |
+|             200 | 32.1 | **46.7** | **59.7** |     45.4 |
+|             400 | 35.5 | **44.8** | **60.8** |     45.6 |
+
+With 16 inputs per batch it was still 25% faster on the M1; with 4 or fewer it was slower.
+So it is used on macOS only, from 16 inputs. Later Apple chips have not been measured. It
+would also help other aarch64 CPUs with few recovery slices, but the point where it stops
+helping is not known.
+
+`create`, 256 MiB in 2000 slices, medians of 3 alternating rounds on the same M1 (a noisy
+machine: the generic kernel took 1.85-2.77 s at 200 slices):
+
+| Recovery slices | Generic | NEON   | par2cmdline-turbo 1.5.0 |
+|----------------:|--------:|-------:|------------------------:|
+|             200 |  2.34 s | 1.60 s |                  1.71 s |
+|             400 |  3.51 s | 3.12 s |                  2.87 s |
 
 ## Verification (Phase 6)
 

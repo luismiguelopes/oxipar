@@ -20,7 +20,8 @@
 //!
 //! All loops are over plain `u16` arrays, which the compiler vectorises: SSE2 on any
 //! x86-64, NEON on aarch64. On x86-64 with the `simd` feature (on by default), an
-//! AVX2 build of the same code is selected at run time (see `crate::simd`).
+//! AVX2 build of the same code is selected at run time, and on Apple silicon a NEON
+//! kernel is used (see `crate::simd`).
 
 use std::thread;
 
@@ -668,7 +669,7 @@ mod tests {
         }
     }
 
-    /// The kernel build chosen at run time (AVX2 on most x86-64 CPUs) must give
+    /// The kernel build chosen for this CPU (AVX2 on most x86-64) must give
     /// exactly the generic build's result.
     #[test]
     fn dispatched_kernel_matches_generic() {

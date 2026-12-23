@@ -11,6 +11,9 @@ tool and the `oxipar-core` library share one version number.
 
 - `create` uses less CPU time: it no longer computes a second MD5 of every slice that
   was never used. The files it writes are the same.
+- Faster creation on Apple silicon, with a NEON encoder kernel: on an Apple M1, about 30%
+  less time at 10% redundancy and 10% less at 20%. It adds one `unsafe` call, in the same
+  module as the AVX2 one. The files are the same.
 
 ## [0.2.0] - 2026-12-23
 

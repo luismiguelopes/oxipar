@@ -26,8 +26,9 @@ Wherever par2cmdline can repair a set, oxipar does too, and it is faster than
 par2cmdline and par2cmdline-turbo.
 
 `unsafe` is forbidden everywhere except one small module (`oxipar-core/src/simd.rs`):
-three lines that pick an AVX2 build of the safe encoder kernel at run time. Building
-with `--no-default-features` removes it and forbids `unsafe` in the whole crate.
+the two calls that enter the AVX2 build of the encoder kernel and the NEON kernel for
+Apple silicon, whose own code is safe Rust. Building with
+`--no-default-features` removes it and forbids `unsafe` in the whole crate.
 
 PAR3 will follow once its specification is final.
 

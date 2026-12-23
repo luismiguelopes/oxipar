@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [features]
 default = ["simd"]
-# Run-time choice of an AVX2 build of the encoder kernel (see oxipar-core).
+# CPU-specific encoder kernels: AVX2, and NEON on Apple silicon (see oxipar-core).
 simd = ["oxipar-core/simd"]
 
 [dependencies]

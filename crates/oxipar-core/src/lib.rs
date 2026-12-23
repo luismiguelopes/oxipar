@@ -55,7 +55,7 @@
 //! ## Features
 //!
 //! - `simd` (default): on x86-64, an AVX2 build of the encoder kernel is chosen at
-//!   run time. This is the only `unsafe` code of the crate. Without the feature,
+//!   run time; on Apple silicon, a NEON kernel is used. This is the only `unsafe` code of the crate. Without the feature,
 //!   the crate is built with `forbid(unsafe_code)`.
 
 // `unsafe` is forbidden, except in the `simd` module when the `simd` feature is on.
@@ -77,6 +77,13 @@ mod gf16;
 pub mod hash;
 mod hashing;
 pub mod job;
+// Built on other aarch64 systems only to test it there.
+#[cfg(all(
+    feature = "simd",
+    target_arch = "aarch64",
+    any(test, target_os = "macos")
+))]
+mod neon;
 pub mod packet;
 mod recovery;
 pub mod repair;
