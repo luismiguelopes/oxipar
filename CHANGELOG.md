@@ -7,7 +7,7 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
-## [0.2.1] - 2026-12-23
+## [0.2.1] - 2026-12-24
 
 ### Changed
 
