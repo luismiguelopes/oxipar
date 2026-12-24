@@ -1,0 +1,38 @@
+name: Rerun jobs without a machine
+
+# GitHub often has no free macOS arm64 machine: the job is cancelled after 15 minutes,
+# before its first step, and the run fails. This runs those jobs again, up to 10
+# attempts. If any job failed after it started, nothing is rerun.
+#
+# No code from the repository is checked out or run here.
+on:
+  workflow_run:
+    workflows: [CI, Benchmarks, Homebrew]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    name: rerun
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 10 }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Rerun if every failed job had no machine
+        run: |
+          jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+              | [(if .conclusion == "cancelled" and (.steps | length) == 0 then "no-machine" else "failed" end), .name] | @tsv')
+          echo "$jobs"
+          if [ -z "$jobs" ] || grep -q '^failed' <<< "$jobs"; then
+            echo "Not rerun."
+            exit 0
+          fi
+          gh run rerun "$RUN" --failed
+          echo "Attempt $ATTEMPT had no machine: rerun."
