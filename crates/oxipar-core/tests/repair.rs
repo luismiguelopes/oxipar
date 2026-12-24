@@ -305,6 +305,51 @@ fn not_enough_recovery_data_changes_nothing() {
     assert!(!dir.join("a.bin.1").exists());
 }
 
+/// Recovery slices that do not belong to the data, in packets that look right: the
+/// rebuilt file is wrong, which has to be noticed before anything is replaced.
+#[test]
+fn wrong_recovery_data_changes_nothing() {
+    use md5::{Digest, Md5};
+
+    let tmp = make_set("wrong", 4);
+    let dir = tmp.path();
+    corrupt(&dir.join("a.bin"), 0, 10);
+    corrupt(&dir.join("d.bin"), 2048, 1); // the short last slice
+    for path in walk(dir) {
+        if path.extension().is_none_or(|e| e != "par2") {
+            continue;
+        }
+        let mut data = fs::read(&path).unwrap();
+        let mut at = 0;
+        while at < data.len() {
+            let len = u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap()) as usize;
+            let packet = &mut data[at..at + len];
+            if packet[48..64] == *b"PAR 2.0\0RecvSlic" {
+                packet[68] ^= 1; // the first byte after the exponent
+                let hash = Md5::digest(&packet[32..]);
+                packet[16..32].copy_from_slice(&hash);
+            }
+            at += len;
+        }
+        fs::write(&path, data).unwrap();
+    }
+    let snapshot = || {
+        let mut files: Vec<_> = walk(dir)
+            .into_iter()
+            .map(|p| (fs::read(&p).unwrap(), p))
+            .collect();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        files
+    };
+    let before = snapshot();
+    let err = repair(dir, &[]).unwrap_err();
+    assert!(
+        matches!(&err, RepairError::Mismatch { name } if name == "a.bin"),
+        "{err}"
+    );
+    assert!(snapshot() == before, "files changed or were left over");
+}
+
 #[test]
 fn a_directory_in_the_way_is_an_error() {
     let tmp = make_set("dirway", 4);

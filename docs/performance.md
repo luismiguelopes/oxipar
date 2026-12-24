@@ -195,6 +195,16 @@ writing the 512 MiB file).
 | 10% of slices corrupted  | 3.40 s |     17.60 s |            4.93 s |
 | last 5% cut off          | 2.61 s |      9.37 s |            2.58 s |
 
+**Checking the rebuilt files.** Until 0.2.1 each rebuilt file was read back for the MD5
+of the whole file, on one thread: 1.2 s for 512 MiB, whatever the damage. It is still read
+back, but slice by slice on all threads. Same machine and file as above, medians of 5
+alternating rounds:
+
+| Damage                  |  0.2.1 |    new |
+|-------------------------|-------:|-------:|
+| 1% of slices corrupted  | 2.44 s | 1.54 s |
+| 10% of slices corrupted | 3.45 s | 2.50 s |
+
 ## Memory (0.1.1)
 
 0.1.0 took half of the physical memory by default, and with large slices that made
@@ -274,8 +284,8 @@ damaged file alone peaks at 884 MiB.
 - **Loading the set** scans the PAR2 files in parallel (Phase 8) and merges their
   packets in a fixed order.
 - **Repair** copies the available slices of the files it rebuilds during its first
-  pass, writes the recomputed ranges in place, then rereads each rebuilt file for
-  its MD5 (usually from the page cache).
+  pass, writes the recomputed ranges in place, then rereads each rebuilt file
+  (usually from the page cache) to check every slice, on all threads.
 - **Whole-file MD5s** in creation run on worker threads (files spread over up to 4
   workers), overlapping with reading and encoding. With many small files the
   encoder, not hashing, sets the pace.

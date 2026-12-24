@@ -206,8 +206,9 @@ exits with 0 too when there was nothing to repair, and with 2 when repair is not
 possible. As par2cmdline does, it moves a damaged file aside to `name.1` (or the
 next free number), creates missing directories, and moves a renamed copy (given as
 an extra file) or a swapped file back into place instead of recomputing it.
-Rebuilt files are written to a temporary file next to the target and checked
-against their MD5. Nothing is renamed until every file is correct, so a failed
+Rebuilt files are written to a temporary file next to the target, read back and
+checked against the MD5 and CRC32 of every slice (or the MD5 of the whole file, when the
+set has no slice checksums). Nothing is renamed until every file is correct, so a failed
 repair leaves the files as they were.
 
 Differences from `par2 repair`:
