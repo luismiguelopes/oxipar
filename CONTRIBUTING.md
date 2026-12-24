@@ -45,7 +45,7 @@ cargo +nightly fuzz run parse_packets
 - One subject per pull request, linked to its issue (`Closes #123`).
 - It is merged once CI is green. The macOS arm64 job sometimes fails after 15 minutes
   because GitHub has no free machine ("The job was not acquired by Runner"): that is
-  not a test failure, and the job only needs to be run again.
+  not a test failure, and `rerun.yml` runs the job again by itself, up to 10 attempts.
 
 ## Releasing (maintainer)
 
