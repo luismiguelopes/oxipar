@@ -7,6 +7,8 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
 ### Changed
 
 - `create` uses less CPU time: it no longer computes a second MD5 of every slice that
@@ -101,7 +103,8 @@ First release.
 - Memory limit for creation and repair: the work is split into passes over byte
   ranges of the slices.
 
-[Unreleased]: https://github.com/luismiguelopes/oxipar/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/luismiguelopes/oxipar/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/luismiguelopes/oxipar/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/luismiguelopes/oxipar/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/luismiguelopes/oxipar/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/luismiguelopes/oxipar/compare/v0.1.0...v0.1.1
