@@ -7,6 +7,14 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Changed
+
+- Faster `repair`: rebuilt files are checked slice by slice on all threads (MD5 and
+  CRC32, as `verify` does), not by the MD5 of the whole file on one thread. Files without
+  slice checksums are still checked by that MD5.
+- A contradictory set, whose slice checksums match a file but whose whole-file MD5 does
+  not, is now repaired. `verify` already accepted such a file.
+
 ## [0.2.1] - 2026-12-24
 
 ### Changed

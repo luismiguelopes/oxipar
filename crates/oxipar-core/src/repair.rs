@@ -15,7 +15,7 @@
 //!    slices as inputs, the chosen exponents as outputs), and the missing slices with
 //!    the same engine applying the inverse matrix.
 //! 4. **Writing.** Every rebuilt file is first written to a temporary file next to it
-//!    and checked against its MD5. Only when all of them are correct are the damaged
+//!    and checked slice by slice (see `check`). Only when all of them are correct are the damaged
 //!    originals renamed to `name.1` (or the next free number, as par2cmdline does)
 //!    and the new files moved into place. A failure before that point leaves every
 //!    file of the set untouched. If one of the renames fails, the files already in
@@ -29,8 +29,7 @@ use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-
-use md5::{Digest, Md5};
+use std::thread;
 
 use crate::encoder::{MemoryPlan, RecoveryEncoder, SliceCombiner, WORDS, kernel};
 use crate::gf16::{input_constant_logs, inv, mul_add_words, recovery_factor, scale_words};
@@ -39,10 +38,13 @@ use crate::job::{Cancelled, Job, Meter, Stage, is_cancellation, read_full};
 use crate::set::{LoadResult, RecoverySet};
 use crate::verify::{FileStatus, Outcome, VerifyReport};
 
+mod check;
+
 /// How to repair a set.
 #[derive(Debug, Clone, Default)]
 pub struct RepairOptions {
-    /// Threads for the computation. Defaults to one per physical core.
+    /// Threads for the computation, and for checking the rebuilt files. Defaults to one
+    /// per physical core to compute, and one per logical CPU to check.
     pub threads: Option<usize>,
     /// Bytes of memory for the recomputed slices and the input buffers. When the
     /// slices do not fit, they are computed in several passes, each for a part of every
@@ -95,9 +97,9 @@ pub enum RepairError {
     /// Something other than a regular file is in the way of a file to repair.
     #[error("cannot repair \"{}\": it exists and is not a regular file", .0.display())]
     NotAFile(PathBuf),
-    /// A rebuilt file does not match its MD5. The recovery data is inconsistent with
+    /// A rebuilt file does not match its checksums. The recovery data is inconsistent with
     /// the set.
-    #[error("rebuilt \"{name}\" does not match its MD5: repair failed")]
+    #[error("rebuilt \"{name}\" does not match its checksums: repair failed")]
     Mismatch {
         /// The stored name.
         name: String,
@@ -387,13 +389,30 @@ pub fn repair_set(
         rebuilding.run(solution.as_ref(), job)?;
         let size = rebuild.iter().map(|&t| report.files[t].length).sum();
         let meter = job.begin(Stage::Checking, size)?;
-        for (&t, temp) in rebuild.iter().zip(&temps) {
-            if Some(file_md5(temp, report.files[t].length, &meter)?) != md5_of[t] {
-                return Err(RepairError::Mismatch {
-                    name: report.files[t].name.clone(),
-                });
-            }
-        }
+        let rebuilt = rebuild
+            .iter()
+            .zip(&temps)
+            .map(|(&t, temp)| {
+                let file = &report.files[t];
+                let checksums = set
+                    .files
+                    .get(&file.file_id)
+                    .and_then(|e| e.checksums.as_ref())
+                    .filter(|_| file.has_slice_checksums);
+                Ok(check::Rebuilt {
+                    name: &file.name,
+                    path: temp,
+                    length: file.length,
+                    md5: md5_of[t].ok_or(RepairError::ReportMismatch)?,
+                    slices: checksums.map(|c| c.checksums.as_slice()),
+                })
+            })
+            .collect::<Result<Vec<_>, RepairError>>()?;
+        // Hashing keeps every logical CPU busy, as in verification.
+        let threads = options
+            .threads
+            .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
+        check::check(&rebuilt, slice_size, threads, &meter)?;
         meter.finish()?;
         // From here on the job cannot be cancelled.
         Ok(job.begin(Stage::Committing, todo.len() as u64)?)
@@ -825,23 +844,6 @@ impl Files {
         }
         Ok(())
     }
-}
-
-/// MD5 of a whole file of `length` bytes.
-fn file_md5(path: &Path, length: u64, meter: &Meter<'_>) -> Result<Md5Hash, RepairError> {
-    let io_error = |error| RepairError::io(path, error);
-    let mut share = meter.share(length);
-    let mut file = File::open(path).map_err(io_error)?;
-    let mut hasher = Md5::new();
-    let mut buf = vec![0u8; 4 << 20];
-    loop {
-        let n = read_full(&mut file, &mut buf, &mut share).map_err(io_error)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(Md5Hash(hasher.finalize().into()))
 }
 
 fn make_parent(path: &Path) -> io::Result<()> {
