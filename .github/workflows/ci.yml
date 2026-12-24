@@ -52,9 +52,27 @@ jobs:
       matrix:
         include:
           - { name: Linux x86-64, os: ubuntu-latest }
-          - { name: macOS aarch64, os: macos-latest }
           - { name: macOS x86-64, os: macos-26-intel }
           - { name: Windows x86-64, os: windows-latest }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - run: cargo test --workspace --locked
+      - name: Tests without the simd feature (no unsafe code)
+        run: cargo test --workspace --locked --no-default-features
+
+  # Not repeated on `main`: GitHub often has no free macOS arm64 machine and cancels
+  # the job after 15 minutes, which turned `main` red although nothing had run. It is
+  # still required on pull requests; run the workflow by hand to test `main`.
+  test-macos-arm:
+    name: test (macOS aarch64)
+    if: ${{ github.event_name != 'push' }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
