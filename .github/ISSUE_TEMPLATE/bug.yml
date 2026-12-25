@@ -1,0 +1,63 @@
+name: Bug report
+description: Something fails, or gives a different result from other PAR2 tools
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        For a security problem, do not open a public issue: see the
+        [security policy](https://github.com/luismiguelopes/oxipar/security/policy).
+  - type: input
+    id: version
+    attributes:
+      label: oxipar version
+      description: The output of `oxipar --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Operating system and processor.
+      placeholder: Debian 13, x86-64
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installed from
+      options:
+        - Homebrew
+        - crates.io (cargo install)
+        - Binary from the releases page
+        - Built from source
+        - Other
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The full command line. Remove private file names if you need to.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Everything it printed, and the exit code (`echo $?`) if you have it.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: >-
+        For a verification or repair problem, the output of `par2 verify` on the same
+        set helps a lot, and so does a small set that shows the problem.
