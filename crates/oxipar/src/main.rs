@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod finder;
 mod progress;
 
 use std::io::{BufRead, Write};
@@ -229,6 +231,12 @@ enum Command {
         #[arg(long)]
         no_volumes: bool,
     },
+    /// Create, verify and repair from Finder, with a right click.
+    #[cfg(target_os = "macos")]
+    Finder {
+        #[command(subcommand)]
+        command: finder::FinderCommand,
+    },
 }
 
 fn main() -> ExitCode {
@@ -317,6 +325,8 @@ fn main() -> ExitCode {
             extra,
             no_volumes,
         } => inspect(file, extra, no_volumes),
+        #[cfg(target_os = "macos")]
+        Command::Finder { command } => finder::main(command),
     }
 }
 

@@ -40,11 +40,14 @@ struct Shared {
     bar: Mutex<Bar>,
 }
 
-/// What is on the terminal. Only drawn while an operation runs, so it never mixes
-/// with the output of the command.
+/// Where the progress goes: the terminal, or a file for another program. Only drawn while
+/// an operation runs, so it never mixes with the output of the command.
 #[derive(Debug, Default)]
 struct Bar {
     enabled: bool,
+    /// Instead of the terminal: a file, always replaced whole.
+    #[cfg(target_os = "macos")]
+    file: Option<std::path::PathBuf>,
     /// When the current operation started.
     running: Option<Instant>,
     /// The number of the current stage, and when it was first seen.
@@ -56,14 +59,29 @@ struct Bar {
 impl Watcher {
     /// Starts watching. With `bar`, shows the progress when stderr is a terminal.
     pub fn start(bar: bool) -> Self {
+        Self::with(Bar {
+            enabled: bar && std::io::stderr().is_terminal(),
+            ..Bar::default()
+        })
+    }
+
+    /// Starts watching, with the progress in `file`, one line each for
+    /// the percentage, the stage, and the details.
+    #[cfg(target_os = "macos")]
+    pub fn to_file(file: std::path::PathBuf) -> Self {
+        Self::with(Bar {
+            enabled: true,
+            file: Some(file),
+            ..Bar::default()
+        })
+    }
+
+    fn with(bar: Bar) -> Self {
         let shared = Arc::new(Shared {
             job: Job::new(),
             received: Arc::new(AtomicUsize::new(0)),
             stopped_by: Mutex::new(None),
-            bar: Mutex::new(Bar {
-                enabled: bar && std::io::stderr().is_terminal(),
-                ..Bar::default()
-            }),
+            bar: Mutex::new(bar),
         });
         let (stop, stopped) = mpsc::channel();
         let thread = {
@@ -201,6 +219,11 @@ impl Bar {
                     now
                 }
             };
+            #[cfg(target_os = "macos")]
+            if let Some(file) = &self.file {
+                write_progress(file, &p, since.elapsed());
+                return;
+            }
             render(&p, since.elapsed())
         };
         self.show(&line);
@@ -223,38 +246,65 @@ impl Bar {
     }
 }
 
-/// One line, under 80 characters: the stage, the bar, and what is known of the
-/// amount, the speed and the time left in this stage.
-fn render(p: &Progress, elapsed: Duration) -> String {
-    let fraction = if p.total == 0 {
+/// Failing to write is not a reason to stop the work.
+#[cfg(target_os = "macos")]
+fn write_progress(file: &std::path::Path, p: &Progress, elapsed: Duration) {
+    let details = details(p, elapsed).join(", ");
+    let text = format!("{}\n{}\n{details}\n", percent(p), p.stage);
+    let new = file.with_extension("new");
+    let _ = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, file));
+}
+
+fn fraction(p: &Progress) -> f64 {
+    if p.total == 0 {
         1.0
     } else {
         p.done as f64 / p.total as f64
-    };
-    // Rounded down: 100% means that the stage is over.
-    let percent = (fraction * 100.0) as u32;
-    let filled = (fraction * BAR_WIDTH as f64) as usize;
+    }
+}
+
+/// Rounded down: 100% means that the stage is over.
+fn percent(p: &Progress) -> u32 {
+    (fraction(p) * 100.0) as u32
+}
+
+/// One line, under 80 characters: the stage, the bar, and what is known of the
+/// amount, the speed and the time left in this stage.
+fn render(p: &Progress, elapsed: Duration) -> String {
+    let filled = (fraction(p) * BAR_WIDTH as f64) as usize;
     let mut line = format!(
-        "{:<10} {percent:>3}% [{:<BAR_WIDTH$}]",
+        "{:<10} {:>3}% [{:<BAR_WIDTH$}]",
         p.stage,
+        percent(p),
         "=".repeat(filled)
     );
+    for detail in details(p, elapsed) {
+        line += "  ";
+        line += &detail;
+    }
+    line
+}
+
+/// What is known of the amount, the speed and the time left.
+fn details(p: &Progress, elapsed: Duration) -> Vec<String> {
+    let mut out = Vec::new();
     let seconds = elapsed.as_secs_f64();
     match p.stage.unit() {
         Unit::Bytes => {
-            line += &format!("  {}", amount(p.done, p.total));
+            out.push(amount(p.done, p.total));
             if seconds > 0.5 {
-                line += &format!("  {:.0} MiB/s", p.done as f64 / seconds / MIB);
+                out.push(format!("{:.0} MiB/s", p.done as f64 / seconds / MIB));
             }
         }
-        Unit::Files => line += &format!("  {} of {} files", p.done, p.total),
+        Unit::Files => out.push(format!("{} of {} files", p.done, p.total)),
         _ => {}
     }
     if elapsed >= ESTIMATE_DELAY && p.done > 0 && p.done < p.total {
+        let fraction = fraction(p);
         let left = seconds * (1.0 - fraction) / fraction;
-        line += &format!("  {} left", duration(left));
+        out.push(format!("{} left", duration(left)));
     }
-    line
+    out
 }
 
 const MIB: f64 = 1048576.0;
