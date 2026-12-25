@@ -6,8 +6,6 @@ A pure-Rust implementation of **PAR2** (Parity Volume Set 2.0): one fast executa
 (SIMD and multi-threaded) that creates, verifies and repairs PAR2 sets, compatible
 with [par2cmdline](https://github.com/Parchive/par2cmdline).
 
-Other Rust crates can verify and repair PAR2 sets; oxipar also creates them.
-
 ## Status
 
 **Creation, verification and repair are complete.** Releases are on GitHub, crates.io
