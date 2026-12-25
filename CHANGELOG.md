@@ -7,6 +7,11 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux and macOS, SIGTERM (`kill`, a shutdown) and closing the terminal clean up as
+  Ctrl-C does, instead of leaving incomplete PAR2 files or temporary files behind.
+
 ## [0.2.2] - 2026-12-25
 
 ### Changed

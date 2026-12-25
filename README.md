@@ -143,7 +143,9 @@ Ctrl-C stops the work and cleans up: `create` deletes the files it was writing, 
 were, with `-i` and `-p` too. Once the repaired files are being moved into place, the
 repair finishes instead (but `-p` then deletes nothing). A second Ctrl-C exits at
 once, and can leave an incomplete set or files called `name.oxipar-tmp` behind, which
-can be deleted.
+can be deleted. On Linux and macOS, `kill` (SIGTERM), a shutdown and closing the terminal
+stop the work and clean up in the same way; with `nohup`, closing the terminal does not
+stop it.
 
 By default, creation uses one thread per physical core and verification one per
 logical CPU. For the same files and options, every file oxipar writes is
@@ -183,7 +185,7 @@ par2cmdline:
 | 6 | I/O error while creating or repairing |
 
 Interrupted with Ctrl-C, a command ends as any other interrupted program, which a
-shell shows as 130 (on Windows, the exit code is 130).
+shell shows as 130 (on Windows, the exit code is 130). After SIGTERM it shows 143.
 
 Differences from `par2 verify`:
 

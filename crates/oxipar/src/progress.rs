@@ -1,7 +1,10 @@
-//! The progress bar and Ctrl-C: one thread that watches the [`Job`] of a command.
+//! The progress bar, and stopping: one thread that watches the [`Job`] of a command.
+//!
+//! Ctrl-C (SIGINT) stops the work and cleans up. So do, on Unix, SIGTERM (`kill`, a
+//! shutdown) and SIGHUP (the terminal was closed).
 
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,8 +33,10 @@ pub struct Watcher {
 #[derive(Debug)]
 struct Shared {
     job: Job,
-    /// Set by the signal handler.
-    signal: Arc<AtomicBool>,
+    /// The signal that arrived and was not looked at yet, or 0. Set by the handler.
+    received: Arc<AtomicUsize>,
+    /// The signal that stopped the work.
+    stopped_by: Mutex<Option<usize>>,
     bar: Mutex<Bar>,
 }
 
@@ -53,7 +58,8 @@ impl Watcher {
     pub fn start(bar: bool) -> Self {
         let shared = Arc::new(Shared {
             job: Job::new(),
-            signal: Arc::new(AtomicBool::new(false)),
+            received: Arc::new(AtomicUsize::new(0)),
+            stopped_by: Mutex::new(None),
             bar: Mutex::new(Bar {
                 enabled: bar && std::io::stderr().is_terminal(),
                 ..Bar::default()
@@ -63,24 +69,25 @@ impl Watcher {
         let thread = {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
-                let mut presses = 0;
+                let mut insisted = false;
                 while stopped.recv_timeout(TICK) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    if shared.take_signal() {
-                        presses += 1;
-                    }
+                    insisted |= shared.take_signal();
                     // The job is cancelled by now: if it is not moving files into
                     // place at this point, it will not start to.
                     let stage = shared.job.progress().map(|p| p.stage);
-                    if presses > 1 && stage != Some(Stage::Committing) {
+                    if insisted && stage != Some(Stage::Committing) {
                         shared.bar().clear();
-                        end_as_interrupted();
+                        end_as_interrupted(SIGINT as usize);
                     }
                     shared.bar().draw(&shared.job);
                 }
             })
         };
-        // Without a handler, Ctrl-C ends the process at once, as it always did.
-        let _ = signal_hook::flag::register(SIGINT, Arc::clone(&shared.signal));
+        for signal in signals() {
+            // Without a handler, the signal ends the process at once.
+            let received = Arc::clone(&shared.received);
+            let _ = signal_hook::flag::register_usize(signal, received, signal as usize);
+        }
         Self {
             shared,
             stop: Some(stop),
@@ -98,20 +105,22 @@ impl Watcher {
         result
     }
 
-    /// Whether Ctrl-C was pressed.
+    /// Whether a signal stopped the work.
     pub fn interrupted(&self) -> bool {
         self.shared.take_signal();
         self.shared.job.is_cancelled()
     }
 
-    /// Stops watching. If Ctrl-C was pressed, ends the process as interrupted.
+    /// Stops watching. If a signal stopped the work, ends the process as that signal does.
     pub fn finish(mut self) {
         self.stop = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        if self.interrupted() {
-            end_as_interrupted();
+        self.shared.take_signal();
+        let stopped_by = *self.shared.stopped_by();
+        if let Some(signal) = stopped_by {
+            end_as_interrupted(signal);
         }
     }
 }
@@ -121,23 +130,55 @@ impl Shared {
         self.bar.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Cancels the job if Ctrl-C was pressed since the last call.
+    fn stopped_by(&self) -> MutexGuard<'_, Option<usize>> {
+        self.stopped_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Cancels the job if a signal arrived since the last call. Returns whether it was
+    /// Ctrl-C on work already being stopped: the user does not want to wait. The other
+    /// signals do not insist, because closing a terminal or shutting down can send
+    /// several.
     fn take_signal(&self) -> bool {
-        let pressed = self.signal.load(Ordering::SeqCst);
-        if pressed {
-            self.job.cancel();
-            self.signal.store(false, Ordering::SeqCst);
+        // Held to the end: a signal seen by two threads must not count twice.
+        let mut stopped_by = self.stopped_by();
+        let signal = self.received.swap(0, Ordering::SeqCst);
+        if signal == 0 {
+            return false;
         }
-        pressed
+        let stopping = stopped_by.is_some();
+        stopped_by.get_or_insert(signal);
+        self.job.cancel();
+        stopping && signal == SIGINT as usize
     }
 }
 
-/// Ends the process the way Ctrl-C does without a handler, so that the shell sees it
-/// and also stops a loop or a script.
-fn end_as_interrupted() -> ! {
+/// The signals that stop the work and clean up.
+#[cfg(unix)]
+fn signals() -> Vec<i32> {
+    use signal_hook::consts::{SIGHUP, SIGTERM};
+    let mut signals = vec![SIGINT, SIGTERM];
+    // Under `nohup` SIGHUP is ignored and must stay so; a handler would replace that.
+    // `nohup` never leaves stderr on a terminal.
+    if std::io::stderr().is_terminal() {
+        signals.push(SIGHUP);
+    }
+    signals
+}
+
+#[cfg(not(unix))]
+fn signals() -> Vec<i32> {
+    vec![SIGINT]
+}
+
+/// Ends the process the way the signal does without a handler, so that the shell sees
+/// it and also stops a loop or a script.
+fn end_as_interrupted(signal: usize) -> ! {
+    let signal = i32::try_from(signal).unwrap_or(SIGINT);
     #[cfg(unix)]
-    let _ = signal_hook::low_level::emulate_default_handler(SIGINT);
-    std::process::exit(130)
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    std::process::exit(128 + signal)
 }
 
 impl Bar {
