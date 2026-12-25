@@ -267,8 +267,8 @@ fn repair_counts_exactly_and_never_goes_back() {
                 Stage::Rescanning,
                 Stage::Solving,
                 Stage::Rebuilding,
-                Stage::Flushing,
                 Stage::Checking,
+                Stage::Flushing,
                 Stage::Committing,
             ]
         );

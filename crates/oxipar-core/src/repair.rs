@@ -15,7 +15,8 @@
 //!    slices as inputs, the chosen exponents as outputs), and the missing slices with
 //!    the same engine applying the inverse matrix.
 //! 4. **Writing.** Every rebuilt file is first written to a temporary file next to it
-//!    and checked slice by slice (see `check`). Only when all of them are correct are the damaged
+//!    and checked slice by slice (see `check`), while it is flushed to disk (see `flush`).
+//!    Only when all of them are correct and on the disk are the damaged
 //!    originals renamed to `name.1` (or the next free number, as par2cmdline does)
 //!    and the new files moved into place. A failure before that point leaves every
 //!    file of the set untouched. If one of the renames fails, the files already in
@@ -39,6 +40,9 @@ use crate::set::{LoadResult, RecoverySet};
 use crate::verify::{FileStatus, Outcome, VerifyReport};
 
 mod check;
+mod flush;
+
+use flush::Flusher;
 
 /// How to repair a set.
 #[derive(Debug, Clone, Default)]
@@ -386,34 +390,38 @@ pub fn repair_set(
                 .memory_limit
                 .unwrap_or_else(crate::cpus::default_memory_limit),
         };
-        rebuilding.run(solution.as_ref(), job)?;
-        let size = rebuild.iter().map(|&t| report.files[t].length).sum();
-        let meter = job.begin(Stage::Checking, size)?;
-        let rebuilt = rebuild
-            .iter()
-            .zip(&temps)
-            .map(|(&t, temp)| {
-                let file = &report.files[t];
-                let checksums = set
-                    .files
-                    .get(&file.file_id)
-                    .and_then(|e| e.checksums.as_ref())
-                    .filter(|_| file.has_slice_checksums);
-                Ok(check::Rebuilt {
-                    name: &file.name,
-                    path: temp,
-                    length: file.length,
-                    md5: md5_of[t].ok_or(RepairError::ReportMismatch)?,
-                    slices: checksums.map(|c| c.checksums.as_slice()),
+        thread::scope(|scope| {
+            let flusher = Flusher::start(scope, job);
+            rebuilding.run(solution.as_ref(), &flusher, job)?;
+            let size = rebuild.iter().map(|&t| report.files[t].length).sum();
+            let meter = job.begin(Stage::Checking, size)?;
+            let rebuilt = rebuild
+                .iter()
+                .zip(&temps)
+                .map(|(&t, temp)| {
+                    let file = &report.files[t];
+                    let checksums = set
+                        .files
+                        .get(&file.file_id)
+                        .and_then(|e| e.checksums.as_ref())
+                        .filter(|_| file.has_slice_checksums);
+                    Ok(check::Rebuilt {
+                        name: &file.name,
+                        path: temp,
+                        length: file.length,
+                        md5: md5_of[t].ok_or(RepairError::ReportMismatch)?,
+                        slices: checksums.map(|c| c.checksums.as_slice()),
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, RepairError>>()?;
-        // Hashing keeps every logical CPU busy, as in verification.
-        let threads = options
-            .threads
-            .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
-        check::check(&rebuilt, slice_size, threads, &meter)?;
-        meter.finish()?;
+                .collect::<Result<Vec<_>, RepairError>>()?;
+            // Hashing keeps every logical CPU busy, as in verification.
+            let threads = options
+                .threads
+                .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
+            check::check(&rebuilt, slice_size, threads, &meter)?;
+            meter.finish()?;
+            flusher.finish(temps.len() as u64, job)
+        })?;
         // From here on the job cannot be cancelled.
         Ok(job.begin(Stage::Committing, todo.len() as u64)?)
     })();
@@ -612,10 +620,15 @@ impl Rebuild<'_> {
     /// the memory limit requires: range `[a, b)` of every missing slice depends only
     /// on range `[a, b)` of the available and recovery slices. The first pass also
     /// copies the available slices.
-    fn run(&self, solution: Option<&Solution>, job: &Job) -> Result<(), RepairError> {
+    fn run(
+        &self,
+        solution: Option<&Solution>,
+        flusher: &Flusher,
+        job: &Job,
+    ) -> Result<(), RepairError> {
         let slice_len = self.slice_size as usize;
-        let mut writer = Files::new(true);
-        let mut reader = Files::new(false);
+        let mut writer = Files::new(Some(flusher));
+        let mut reader = Files::new(None);
         let m = self.missing.len();
         // S and the rebuilt slices are in memory at the same time.
         let memory = MemoryPlan::new(
@@ -680,9 +693,7 @@ impl Rebuild<'_> {
                 break;
             }
         }
-        meter.finish()?;
-        let meter = job.begin(Stage::Flushing, self.temps.len() as u64)?;
-        writer.sync(&meter)?;
+        writer.close()?;
         Ok(meter.finish()?)
     }
 
@@ -718,7 +729,7 @@ impl Rebuild<'_> {
         solution: &Solution,
         memory: MemoryPlan,
         range: std::ops::Range<usize>,
-        (reader, writer): (&mut Files, &mut Files),
+        (reader, writer): (&mut Files<'_>, &mut Files<'_>),
         meter: &Meter<'_>,
     ) -> Result<(), RepairError> {
         let m = self.missing.len();
@@ -761,17 +772,23 @@ impl Rebuild<'_> {
 /// A few open files, for reading or writing at given offsets. Files are reopened
 /// as needed, so sets with thousands of files stay under the open-file limit.
 #[derive(Debug)]
-struct Files {
-    write: bool,
+struct Files<'a> {
+    /// Where files opened for writing go when they are closed. `None` when reading.
+    flusher: Option<&'a Flusher>,
+    /// Bytes written since the last head start.
+    unflushed: usize,
     open: Vec<(PathBuf, File)>,
 }
 
-impl Files {
+impl<'a> Files<'a> {
     const KEEP: usize = 16;
+    /// Bytes written between two head starts.
+    const FLUSH_EVERY: usize = 64 << 20;
 
-    fn new(write: bool) -> Self {
+    fn new(flusher: Option<&'a Flusher>) -> Self {
         Self {
-            write,
+            flusher,
+            unflushed: 0,
             open: Vec::new(),
         }
     }
@@ -780,15 +797,15 @@ impl Files {
         let i = match self.open.iter().position(|(p, _)| p == path) {
             Some(i) => i,
             None => {
-                let file = if self.write {
+                let file = if self.flusher.is_some() {
                     OpenOptions::new().write(true).open(path)?
                 } else {
                     File::open(path)?
                 };
                 if self.open.len() >= Self::KEEP {
-                    let (_, old) = self.open.remove(0);
-                    if self.write {
-                        old.sync_all()?;
+                    let (path, old) = self.open.remove(0);
+                    if let Some(flusher) = self.flusher {
+                        flusher.written(path, old)?;
                     }
                 }
                 self.open.push((path.to_path_buf(), file));
@@ -831,16 +848,27 @@ impl Files {
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.write_all(data))
             .map_err(io_error)?;
+        self.unflushed += data.len();
+        if self.unflushed >= Self::FLUSH_EVERY {
+            self.unflushed = 0;
+            if let Some(flusher) = self.flusher {
+                flusher
+                    .head_start(path, self.get(path).map_err(io_error)?)
+                    .map_err(io_error)?;
+            }
+        }
         meter.add(data.len() as u64);
         Ok(())
     }
 
-    /// Flushes the files still open to disk (the others were closed after writing).
-    fn sync(&mut self, meter: &Meter<'_>) -> Result<(), RepairError> {
-        for (path, file) in &self.open {
-            meter.check()?;
-            file.sync_all().map_err(|e| RepairError::io(path, e))?;
-            meter.add(1);
+    /// Closes the files, which are then flushed.
+    fn close(&mut self) -> Result<(), RepairError> {
+        for (path, file) in self.open.drain(..) {
+            if let Some(flusher) = self.flusher {
+                flusher
+                    .written(path.clone(), file)
+                    .map_err(|e| RepairError::io(&path, e))?;
+            }
         }
         Ok(())
     }
