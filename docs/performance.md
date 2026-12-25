@@ -246,7 +246,7 @@ to repair 1% damage. Now 8 threads flush while the files are written and checked
 (`repair/flush.rs`). Medians of 5 alternating rounds (3 on the i7), 512 MiB; "small files"
 is 100 damaged files out of 1000 of 100 kB:
 
-| Machine, damage          |  0.2.2 | 0.2.2 again |    new | par2cmdline |
+| Machine, damage          |  0.2.2 | 0.2.2 again |  0.2.3 | par2cmdline |
 |--------------------------|-------:|------------:|-------:|------------:|
 | Neoverse-N2, 1%          | 3.00 s |      3.00 s | 2.23 s |      2.30 s |
 | Neoverse-N2, 10%         | 4.41 s |      4.43 s | 2.84 s |             |
