@@ -20,9 +20,9 @@ copies), reaches the same verdict and exit code as `par2 verify`, and is as fast
 or faster (see [docs/performance.md](https://github.com/luismiguelopes/oxipar/blob/main/docs/performance.md)).
 
 `oxipar repair` restores damaged, missing, renamed and swapped files byte for byte.
-Wherever par2cmdline can repair a set, oxipar does too. On the Intel laptop used for the
-benchmarks it is faster than par2cmdline and par2cmdline-turbo; repair has not been
-measured on ARM since 0.1.0.
+Wherever par2cmdline can repair a set, oxipar does too. It is faster than par2cmdline
+when 5% of the slices or more are damaged. With 1% it is faster on the Intel laptop used
+for the benchmarks, but slower on the two ARM machines measured.
 
 `unsafe` is forbidden everywhere except one small module (`oxipar-core/src/simd.rs`):
 the two calls that enter the AVX2 build of the encoder kernel and the NEON kernel for
