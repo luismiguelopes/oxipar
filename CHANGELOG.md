@@ -7,6 +7,12 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Added
+
+- macOS: create, verify and repair from Finder, with a right click on files or folders, a
+  progress window and a Stop button. `oxipar finder install` adds the two Quick Actions
+  for the current user, `oxipar finder remove` removes them.
+
 ## [0.2.3] - 2026-12-25
 
 ### Changed
