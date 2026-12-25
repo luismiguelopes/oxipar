@@ -28,8 +28,9 @@ OpenMP. Shared machines are noisy: small differences mean nothing.
 | repair, 10% of slices damaged | 4.56 s | 13.09 s | 7.13 s | 4.48 s | 14.46 s | 6.24 s |
 | repair, last 5% cut off       | 3.41 s |  7.99 s | 3.84 s | 3.58 s |  7.88 s | 3.35 s |
 
-With little damage, oxipar is slower than par2cmdline on both. The cause has not been
-measured.
+With 1% damage, 0.2.2 was slower than par2cmdline on the Neoverse-N2 because it waited for
+the disk (see "Flushing early" below). On the M1 the two runs above were too few: with 5
+rounds oxipar took 2.73 s and par2cmdline 3.19 s, in a wide range (2.4-4.3 s).
 
 The tables below were measured with the version current when each part was written.
 
@@ -238,6 +239,28 @@ alternating rounds:
 | 1% of slices corrupted  | 2.44 s | 1.54 s |
 | 10% of slices corrupted | 3.45 s | 2.50 s |
 
+**Flushing early.** No file is replaced before its rebuilt copy is on the disk (`fsync`), so
+that a power cut cannot leave a half-written file in its place. Up to 0.2.2 that began when
+everything was written, one file at a time: 1.46 s of the 2.92 s that the Neoverse-N2 took
+to repair 1% damage. Now 8 threads flush while the files are written and checked
+(`repair/flush.rs`). Medians of 5 alternating rounds (3 on the i7), 512 MiB; "small files"
+is 100 damaged files out of 1000 of 100 kB:
+
+| Machine, damage          |  0.2.2 | 0.2.2 again |    new | par2cmdline |
+|--------------------------|-------:|------------:|-------:|------------:|
+| Neoverse-N2, 1%          | 3.00 s |      3.00 s | 2.23 s |      2.30 s |
+| Neoverse-N2, 10%         | 4.41 s |      4.43 s | 2.84 s |             |
+| Neoverse-N2, small files | 0.47 s |             | 0.46 s |      1.68 s |
+| M1 (virtual), 1%         | 2.43 s |      2.49 s | 2.17 s |      2.16 s |
+| M1 (virtual), 10%        | 4.36 s |      5.15 s | 4.99 s |             |
+| M1 (virtual), small files | 0.90 s |            | 0.82 s |      2.05 s |
+| i7-8569U, 1%             | 1.53 s |      1.52 s | 1.50 s |      2.30 s |
+| i7-8569U, 10%            | 2.32 s |      2.49 s | 2.22 s |             |
+| i7-8569U, small files    | 4.60 s |             | 3.33 s |      1.87 s |
+
+The M1 runner is too noisy to show a difference. On the i7, macOS makes the drive itself
+write its cache for every file, which is what small files spend their time on.
+
 ## Memory (0.1.1)
 
 0.1.0 took half of the physical memory by default, and with large slices that made
@@ -318,7 +341,8 @@ damaged file alone peaks at 884 MiB.
   packets in a fixed order.
 - **Repair** copies the available slices of the files it rebuilds during its first
   pass, writes the recomputed ranges in place, then rereads each rebuilt file
-  (usually from the page cache) to check every slice, on all threads.
+  (usually from the page cache) to check every slice, on all threads. The files are
+  flushed to disk meanwhile.
 - **Whole-file MD5s** in creation run on worker threads (files spread over up to 4
   workers), overlapping with reading and encoding. With many small files the
   encoder, not hashing, sets the pace.
