@@ -4,7 +4,7 @@
 
 mod progress;
 
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -74,7 +74,7 @@ struct Common {
 }
 
 impl Common {
-    /// Starts the progress bar and the handling of Ctrl-C.
+    /// Starts the progress bar and the handling of Ctrl-C and similar signals.
     fn watch(&self) -> Watcher {
         Watcher::start(self.quiet == 0)
     }
@@ -82,7 +82,8 @@ impl Common {
     /// Says what a cancelled command left behind.
     fn print_interrupted(&self, state: &str) {
         if self.quiet < 2 {
-            eprintln!("interrupted: {state}");
+            // The terminal may be gone, and `eprintln!` would panic.
+            let _ = writeln!(std::io::stderr(), "interrupted: {state}");
         }
     }
 
@@ -638,7 +639,7 @@ fn repair(
 }
 
 /// Deletes the PAR2 files that were loaded and the given backups (`-p`), unless
-/// Ctrl-C was pressed before this point.
+/// the command was interrupted before this point.
 fn purge(
     result: &LoadResult,
     backups: &[PathBuf],

@@ -521,10 +521,10 @@ fn contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-/// Runs oxipar and presses Ctrl-C after `ms` milliseconds. Returns whether it was
+/// Runs oxipar and sends it a signal after `ms` milliseconds. Returns whether it was
 /// interrupted; if not, it had already succeeded.
 #[cfg(unix)]
-fn interrupt_after(dir: &Path, args: &[&str], ms: u64) -> bool {
+fn interrupt_after(dir: &Path, args: &[&str], (name, number): (&str, i32), ms: u64) -> bool {
     use std::os::unix::process::ExitStatusExt;
     let mut child = Command::new(BIN)
         .current_dir(dir)
@@ -535,13 +535,13 @@ fn interrupt_after(dir: &Path, args: &[&str], ms: u64) -> bool {
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(ms));
     let _ = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args([&format!("-{name}"), &child.id().to_string()])
         .output();
     let status = child.wait().unwrap();
     if status.success() {
         return false;
     }
-    assert_eq!(status.signal(), Some(2), "{status:?} after {ms} ms");
+    assert_eq!(status.signal(), Some(number), "{status:?} after {ms} ms");
     true
 }
 
@@ -561,7 +561,18 @@ fn interrupt_at_many_points(mut run: impl FnMut(u64) -> bool) {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_while_creating_leaves_only_the_inputs() {
-    let tmp = TempDir::with_basic_inputs("ctrl-c-create");
+    stopped_while_creating(("INT", 2));
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_while_creating_leaves_only_the_inputs() {
+    stopped_while_creating(("TERM", 15));
+}
+
+#[cfg(unix)]
+fn stopped_while_creating(signal: (&str, i32)) {
+    let tmp = TempDir::with_basic_inputs(&format!("stop-create-{}", signal.0));
     let dir = tmp.path();
     write_big_file(&dir.join("big"));
     let before = contents(dir);
@@ -578,7 +589,7 @@ fn ctrl_c_while_creating_leaves_only_the_inputs() {
         "big",
     ];
     interrupt_at_many_points(|ms| {
-        let interrupted = interrupt_after(dir, &args, ms);
+        let interrupted = interrupt_after(dir, &args, signal, ms);
         if interrupted {
             // Interrupted after the last stage, the set is complete.
             let verified = oxipar(dir, &["verify", "-q", "set.par2"]).status.success();
@@ -594,7 +605,18 @@ fn ctrl_c_while_creating_leaves_only_the_inputs() {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_while_repairing_in_place_never_loses_data() {
-    let tmp = TempDir::with_basic_inputs("ctrl-c-repair");
+    stopped_while_repairing(("INT", 2));
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_while_repairing_in_place_never_loses_data() {
+    stopped_while_repairing(("TERM", 15));
+}
+
+#[cfg(unix)]
+fn stopped_while_repairing(signal: (&str, i32)) {
+    let tmp = TempDir::with_basic_inputs(&format!("stop-repair-{}", signal.0));
     let dir = tmp.path();
     write_big_file(&dir.join("big"));
     let out = oxipar(
@@ -615,7 +637,7 @@ fn ctrl_c_while_repairing_in_place_never_loses_data() {
         "repair", "-i", "-p", "-t", "1", "-m", "4", "set.par2", "renamed",
     ];
     interrupt_at_many_points(|ms| {
-        let interrupted = interrupt_after(dir, &args, ms);
+        let interrupted = interrupt_after(dir, &args, signal, ms);
         let after = contents(dir);
         if after != before {
             // Too late to stop: everything is repaired, and nothing else is left.
