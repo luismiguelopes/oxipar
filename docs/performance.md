@@ -200,7 +200,7 @@ of the whole file, on one thread: 1.2 s for 512 MiB, whatever the damage. It is 
 back, but slice by slice on all threads. Same machine and file as above, medians of 5
 alternating rounds:
 
-| Damage                  |  0.2.1 |    new |
+| Damage                  |  0.2.1 |  0.2.2 |
 |-------------------------|-------:|-------:|
 | 1% of slices corrupted  | 2.44 s | 1.54 s |
 | 10% of slices corrupted | 3.45 s | 2.50 s |
