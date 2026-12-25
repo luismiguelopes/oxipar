@@ -5,8 +5,8 @@ welcome. For security problems, see [SECURITY.md](SECURITY.md).
 
 ## Reporting a bug
 
-Please include the oxipar version (`oxipar --version`), the platform, the command
-line, and its output. For a verification or repair problem, the output of
+The issue form asks for the oxipar version (`oxipar --version`), the platform, the
+command line, and its output. For a verification or repair problem, the output of
 `par2 verify` on the same set helps a lot. If you can, attach a small set that shows
 the problem.
 
