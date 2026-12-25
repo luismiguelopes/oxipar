@@ -19,6 +19,9 @@ cargo test --workspace
 cargo test --workspace --no-default-features   # without the only unsafe module
 ```
 
+Run the tests in the foreground: the Ctrl-C tests fail when the shell starts them as a
+background job, because SIGINT is then ignored.
+
 Tests that compare oxipar with par2cmdline are skipped when `par2` is not on the
 `PATH`. With it installed, the slow differential tests run random cases against it:
 

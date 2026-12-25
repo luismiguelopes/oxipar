@@ -1,5 +1,21 @@
 # Performance notes
 
+## Summary (0.2.2)
+
+One random 512 MiB file, 2000 slices, 200 recovery slices, on a MacBook Pro i7-8569U
+(4 cores / 8 threads, AVX2), macOS. Medians, with the order of the tools alternated: 5
+runs for creation, 3 for the rest, and a single run for the two par2cmdline times above
+10 s. par2cmdline 2.0.0, par2cmdline-turbo 1.5.0, ParPar 0.4.6.
+
+| Operation                     | oxipar | par2cmdline | par2cmdline-turbo | ParPar |
+|-------------------------------|-------:|------------:|------------------:|-------:|
+| create, 10% redundancy        | 1.83 s |     14.34 s |            1.91 s | 1.80 s |
+| verify, intact                | 0.26 s |      0.30 s |            0.87 s |        |
+| repair, 1% of slices damaged  | 1.60 s |      2.36 s |            2.84 s |        |
+| repair, 10% of slices damaged | 2.41 s |     15.99 s |            4.44 s |        |
+
+The tables below were measured with the version current when each part was written.
+
 ## Where the time goes
 
 Creating a set has two costs:
@@ -186,7 +202,7 @@ incremental solver picks independent exponents one at a time instead.
 
 `scripts/bench-repair.sh`: 512 MiB, 2000 slices, 200 recovery slices, one file;
 each tool repairs a fresh copy, best of 2 (the time includes verification and
-writing the 512 MiB file).
+writing the 512 MiB file). Measured before 0.2.2, which is faster (see below).
 
 | Damage                   | oxipar | par2cmdline | par2cmdline-turbo |
 |--------------------------|-------:|------------:|------------------:|
