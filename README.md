@@ -21,8 +21,9 @@ or faster (see [docs/performance.md](https://github.com/luismiguelopes/oxipar/bl
 
 `oxipar repair` restores damaged, missing, renamed and swapped files byte for byte.
 Wherever par2cmdline can repair a set, oxipar does too. It is faster than par2cmdline
-when 5% of the slices or more are damaged. With 1% it is faster on the Intel laptop used
-for the benchmarks, but slower on the two ARM machines measured.
+when 5% of the slices or more are damaged; with 1% it is as fast or faster, depending on
+the machine. Many small damaged files take longer than with par2cmdline on macOS, because
+oxipar waits until the repaired files are on the disk.
 
 `unsafe` is forbidden everywhere except one small module (`oxipar-core/src/simd.rs`):
 the two calls that enter the AVX2 build of the encoder kernel and the NEON kernel for

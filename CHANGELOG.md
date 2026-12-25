@@ -7,6 +7,12 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Changed
+
+- Faster `repair` where the disk is slow or many small files are damaged: rebuilt files are
+  flushed to disk while they are written and checked, several at once, not afterwards one
+  by one. As before, no file is replaced before everything is on the disk.
+
 ### Fixed
 
 - On Linux and macOS, SIGTERM (`kill`, a shutdown) and closing the terminal clean up as
