@@ -230,6 +230,11 @@ Derived by running `par2 repair`; see `compare_repair` in
 - **Renames instead of rebuilds:** a renamed copy given as an extra file, or two
   swapped files, are moved back into place with no recovery data used and no
   backup left behind.
+- **Contradictory set** (every slice checksum right, the whole-file MD5 in the FileDesc
+  packet wrong): the slices decide. `verify` accepts the file (exit 0), and `repair`
+  rebuilds it when it is damaged, missing or renamed (exit 0), with no warning. oxipar does
+  the same since 0.2.2. par2cmdline-turbo 1.5.0 calls even the intact file damaged (exit
+  1), and its repair ends with exit 5.
 - **Recovery slices used:** exactly as many as there are missing slices ("27
   recovery blocks will be used to repair").
 - **`-p`:** after a successful repair, or when nothing needed repairing (also
