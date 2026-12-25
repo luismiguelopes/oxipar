@@ -14,6 +14,23 @@ runs for creation, 3 for the rest, and a single run for the two par2cmdline time
 | repair, 1% of slices damaged  | 1.60 s |      2.36 s |            2.84 s |        |
 | repair, 10% of slices damaged | 2.41 s |     15.99 s |            4.44 s |        |
 
+On ARM, 0.2.2 on GitHub's runners (`bench.yml`, run 51788867216), 512 MiB: best of 3 for
+creation, best of 2 for repair. par2cmdline comes from Homebrew on macOS, built without
+OpenMP. Shared machines are noisy: small differences mean nothing.
+
+| Operation                     | M1 (virtual, 3 cores): oxipar | par2cmdline | turbo | Neoverse-N2 (4 cores): oxipar | par2cmdline | turbo |
+|-------------------------------|-------:|--------:|-------:|-------:|--------:|-------:|
+| create, 5% redundancy         | 2.22 s |  7.52 s | 2.13 s | 1.66 s |  6.95 s | 1.94 s |
+| create, 10% redundancy        | 2.98 s | 12.64 s | 2.90 s | 2.63 s | 13.25 s | 3.22 s |
+| create, 30% redundancy        | 7.47 s | 37.41 s | 8.87 s | 6.17 s | 38.50 s | 8.69 s |
+| repair, 1% of slices damaged  | 3.87 s |  2.67 s | 4.55 s | 3.48 s |  2.29 s | 3.03 s |
+| repair, 5% of slices damaged  | 4.14 s |  7.12 s | 5.24 s | 3.61 s |  7.64 s | 4.47 s |
+| repair, 10% of slices damaged | 4.56 s | 13.09 s | 7.13 s | 4.48 s | 14.46 s | 6.24 s |
+| repair, last 5% cut off       | 3.41 s |  7.99 s | 3.84 s | 3.58 s |  7.88 s | 3.35 s |
+
+With little damage, oxipar is slower than par2cmdline on both. The cause has not been
+measured.
+
 The tables below were measured with the version current when each part was written.
 
 ## Where the time goes
