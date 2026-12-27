@@ -14,6 +14,10 @@ runs for creation, 3 for the rest, and a single run for the two par2cmdline time
 | repair, 1% of slices damaged  | 1.60 s |      2.36 s |            2.84 s |        |
 | repair, 10% of slices damaged | 2.41 s |     15.99 s |            4.44 s |        |
 
+Measured again with 0.2.3, on the same machine but busier, the picture is the same: create
+1.96 / 15.96 / 2.15 / 1.99 s, verify 0.30 / 0.30 / 0.87 s, repair 1.59 / 2.39 / 2.82 s with
+1% damage and 2.62 / 17.53 / 4.81 s with 10%.
+
 On ARM, 0.2.2 on GitHub's runners (`bench.yml`, run 51788867216), 512 MiB: best of 3 for
 creation, best of 2 for repair. par2cmdline comes from Homebrew on macOS, built without
 OpenMP. Shared machines are noisy: small differences mean nothing.
