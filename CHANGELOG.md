@@ -12,6 +12,12 @@ tool and the `oxipar-core` library share one version number.
 - macOS: create, verify and repair from Finder, with a right click on files or folders, a
   progress window and a Stop button. `oxipar finder install` adds the two Quick Actions
   for the current user, `oxipar finder remove` removes them.
+- Library: `on_disk_path`, the path of a file with its name spelled as in its directory.
+
+### Fixed
+
+- On macOS, the recovery volumes were not found when the name of the `.par2` file was given
+  with its accents, or its case, written otherwise than on the disk.
 
 ## [0.2.3] - 2026-12-25
 

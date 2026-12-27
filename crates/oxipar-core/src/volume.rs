@@ -47,6 +47,51 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then_some(&s[prefix.len()..])
 }
 
+/// Returns `path` with its file name spelled as in its directory.
+///
+/// macOS finds a file whether its accents are composed (`é`) or not (`e` and an accent),
+/// and usually whatever the case, and Finder hands over names that are not composed.
+/// Such a name opens the file but does not compare equal to the names next to it.
+///
+/// `path` is returned unchanged when its name is listed as it is, when the file does not
+/// exist or its directory cannot be read, when several names could be meant (hard links),
+/// and on systems other than Unix.
+pub fn on_disk_path(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    if let Some(name) = listed_name(path) {
+        return path.with_file_name(name);
+    }
+    path.to_path_buf()
+}
+
+/// The one name that the file of `path` has in its directory, if it is another.
+#[cfg(unix)]
+fn listed_name(path: &Path) -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+
+    let name = path.file_name()?;
+    let inode = std::fs::symlink_metadata(path).ok()?.ino();
+    let mut found = None;
+    for entry in std::fs::read_dir(directory_of(path)).ok()? {
+        let entry = entry.ok()?;
+        let listed = entry.file_name();
+        if listed == name {
+            return None;
+        }
+        if entry.ino() == inode && found.replace(listed).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+fn directory_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
 /// Returns `path` followed by the other files of the same PAR2 set in its directory:
 /// the index file `base.par2` and every `base.volXX+YY.par2` / `base.volXX-YY.par2`,
 /// ordered by first exponent.
@@ -54,17 +99,15 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 /// `path` itself is always first, even if its name does not follow the conventions.
 pub fn discover_volumes(path: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut out = vec![path.to_path_buf()];
-    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+    let listed = on_disk_path(path);
+    let Some(file_name) = listed.file_name().and_then(|n| n.to_str()) else {
         return Ok(out);
     };
     let Some((base, _)) = split_par2_name(file_name) else {
         return Ok(out);
     };
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let entries = std::fs::read_dir(&dir).map_err(|e| Error::io(&dir.display().to_string(), e))?;
+    let dir = directory_of(path);
+    let entries = std::fs::read_dir(dir).map_err(|e| Error::io(&dir.display().to_string(), e))?;
 
     let mut siblings: Vec<(Option<u64>, String, PathBuf)> = Vec::new();
     for entry in entries {
@@ -92,6 +135,33 @@ pub fn discover_volumes(path: &Path) -> Result<Vec<PathBuf>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn volumes_are_found_however_the_accents_are_written() {
+        let dir = std::env::temp_dir().join(format!("oxipar-accents-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (composed, decomposed) = ("\u{e9}", "e\u{301}");
+        for name in ["", ".vol0+1", ".vol1+2"] {
+            std::fs::write(dir.join(format!("{composed}{name}.par2")), name).unwrap();
+        }
+        let index = dir.join(format!("{composed}.par2"));
+        let asked = dir.join(format!("{decomposed}.par2"));
+        let resolved = on_disk_path(&asked);
+        let found = discover_volumes(&asked).unwrap();
+        let missing = dir.join("missing.par2");
+        let unchanged = on_disk_path(&missing);
+        // Two names for one file: there is no way to tell which one is meant.
+        std::fs::hard_link(&index, dir.join("other")).unwrap();
+        let ambiguous = on_disk_path(&asked);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(resolved, index);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[0], asked);
+        assert_eq!(unchanged, missing);
+        assert_eq!(ambiguous, asked);
+    }
 
     #[test]
     fn splits_names() {

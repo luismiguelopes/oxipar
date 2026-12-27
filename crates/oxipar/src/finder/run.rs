@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use oxipar_core::{
     CreateError, CreateOptions, Error, FileStatus, LoadResult, Outcome, Redundancy, RepairAction,
     RepairError, RepairOptions, Slicing, VerifyError, VerifyOptions, VerifyReport, VolumeScheme,
-    collect_inputs, create_set, discover_volumes, load_files, repair_set, split_par2_name,
-    verify_set,
+    collect_inputs, create_set, discover_volumes, load_files, on_disk_path, repair_set,
+    split_par2_name, verify_set,
 };
 
 use crate::progress::Watcher;
@@ -63,7 +63,8 @@ pub fn run(job: &Path) -> io::Result<()> {
     let items: Vec<PathBuf> = fs::read(job.join("items"))?
         .split(|b| *b == 0)
         .filter(|i| !i.is_empty())
-        .map(|i| PathBuf::from(OsStr::from_bytes(i)))
+        // Finder does not write accents as the disk does.
+        .map(|i| on_disk_path(Path::new(OsStr::from_bytes(i))))
         .collect();
     let watcher = Watcher::to_file(job.join("progress"));
     let message = match mode.trim() {

@@ -119,4 +119,4 @@ pub use verify::{
     ExtraReport, FileReport, FileStatus, Outcome, SliceLocation, VerifyError, VerifyOptions,
     VerifyReport, verify_set,
 };
-pub use volume::{discover_volumes, split_par2_name};
+pub use volume::{discover_volumes, on_disk_path, split_par2_name};

@@ -168,6 +168,38 @@ fn awkward_names_are_created_verified_and_repaired() {
     }
 }
 
+/// Finder hands over `é` as `e` and an accent, even if the disk has one character.
+#[test]
+fn accents_as_finder_writes_them() {
+    let tmp = TempDir::new();
+    let file = tmp.write("foto \u{e9}.dat", 200_000);
+    let original = fs::read(&file).unwrap();
+    let from_finder = tmp.files().join("foto e\u{301}.dat");
+    assert_eq!(tmp.run("create", &[&from_finder]).0, "ok");
+    // Named, and stored in the set, as on the disk.
+    let par2 = tmp.par2();
+    assert!(
+        par2.contains(&"foto \u{e9}.dat.par2".to_owned()),
+        "{par2:?}"
+    );
+    let index = fs::read(tmp.files().join("foto \u{e9}.dat.par2")).unwrap();
+    let stored = "foto \u{e9}.dat".as_bytes();
+    assert!(index.windows(stored.len()).any(|w| w == stored));
+
+    damage(&file, 5000, 3000);
+    let selected: Vec<PathBuf> = par2
+        .iter()
+        .map(|n| tmp.files().join(n.replace('\u{e9}', "e\u{301}")))
+        .collect();
+    let all: Vec<&Path> = selected.iter().map(PathBuf::as_path).collect();
+    for items in [&all[..1], &all[1..], &all[..]] {
+        let (kind, _, details) = tmp.run("check", items);
+        assert_eq!(kind, "repairable", "{details}");
+    }
+    assert_eq!(tmp.run("repair", &all).1, "Repair complete");
+    assert_eq!(fs::read(&file).unwrap(), original);
+}
+
 #[test]
 fn several_items_make_one_set_named_after_their_folder() {
     let tmp = TempDir::new();
