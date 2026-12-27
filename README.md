@@ -223,6 +223,22 @@ Differences from `par2 repair`:
 It prints the recovery set ID, the slice size, the files (name, size, MD5), the
 recovery slices, the creator, and any damaged packets it found.
 
+### Finder (macOS)
+
+```sh
+oxipar finder install
+```
+
+adds two Quick Actions to the menu that a right click opens in Finder, for the current
+user:
+
+- **Create PAR2**, on files or folders: one set with 10% redundancy, next to them.
+- **Verify or Repair PAR2**, on any `.par2` file of a set: checks the files, and repairs
+  them only after a click on Repair. Damaged files are kept under another name.
+
+A window shows the progress, with a Stop button. `oxipar finder remove` removes the
+actions.
+
 ## Development
 
 See [CONTRIBUTING.md](https://github.com/luismiguelopes/oxipar/blob/main/CONTRIBUTING.md).
