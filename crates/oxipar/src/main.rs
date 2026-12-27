@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "macos", windows))]
+mod actions;
+#[cfg(windows)]
+mod explorer;
 #[cfg(target_os = "macos")]
 mod finder;
 mod progress;
@@ -231,6 +235,12 @@ enum Command {
         #[arg(long)]
         no_volumes: bool,
     },
+    /// Create, verify and repair from Windows Explorer, with a right click.
+    #[cfg(windows)]
+    Explorer {
+        #[command(subcommand)]
+        command: explorer::ExplorerCommand,
+    },
     /// Create, verify and repair from Finder, with a right click.
     #[cfg(target_os = "macos")]
     Finder {
@@ -325,6 +335,8 @@ fn main() -> ExitCode {
             extra,
             no_volumes,
         } => inspect(file, extra, no_volumes),
+        #[cfg(windows)]
+        Command::Explorer { command } => explorer::main(command),
         #[cfg(target_os = "macos")]
         Command::Finder { command } => finder::main(command),
     }

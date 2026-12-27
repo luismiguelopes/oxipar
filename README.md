@@ -239,6 +239,20 @@ user:
 A window shows the progress, with a Stop button. `oxipar finder remove` removes the
 actions.
 
+### Explorer (Windows)
+
+```sh
+oxipar explorer install
+```
+
+adds the same actions for the current user, without administrator rights: **Create PAR2** on
+a file or folder, and **Verify or Repair PAR2** on a `.par2` file. For several files or
+folders in one set, use **Send to**, **Create PAR2**. On Windows 11 they are all under
+"Show more options" (Shift+F10).
+
+The work is shown in a console window: Ctrl-C stops it, and nothing is repaired without
+asking. `oxipar explorer remove` removes the actions.
+
 ## Development
 
 See [CONTRIBUTING.md](https://github.com/luismiguelopes/oxipar/blob/main/CONTRIBUTING.md).
