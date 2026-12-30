@@ -14,6 +14,9 @@ and Homebrew (see [CHANGELOG.md](https://github.com/luismiguelopes/oxipar/blob/m
 verifies and repairs with them, and for the same input and options the files are
 byte-identical to par2cmdline's (except for the Creator packet). Creation is 3-10x
 faster than par2cmdline 2.0.0, on par with par2cmdline-turbo and ParPar.
+In daily use, protecting a 91 GiB phone backup with 15% redundancy takes under 13 minutes on a
+4-core laptop; par2cmdline took 48 to 79 minutes for 66-71 GiB
+(see [the log](https://github.com/luismiguelopes/oxipar/blob/main/docs/performance.md#a-real-backup)).
 
 `oxipar verify` finds slices wherever they are (moved, in another file, in renamed
 copies), reaches the same verdict and exit code as `par2 verify`, and is as fast
