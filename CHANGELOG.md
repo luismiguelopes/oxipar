@@ -7,6 +7,8 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-30
+
 ### Added
 
 - Windows: create, verify and repair from Explorer, with a right click on a file or folder, or
@@ -146,7 +148,8 @@ First release.
 - Memory limit for creation and repair: the work is split into passes over byte
   ranges of the slices.
 
-[Unreleased]: https://github.com/luismiguelopes/oxipar/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/luismiguelopes/oxipar/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/luismiguelopes/oxipar/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/luismiguelopes/oxipar/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/luismiguelopes/oxipar/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/luismiguelopes/oxipar/compare/v0.2.1...v0.2.2
