@@ -7,6 +7,12 @@ tool and the `oxipar-core` library share one version number.
 
 ## [Unreleased]
 
+### Added
+
+- Windows: create, verify and repair from Explorer, with a right click on a file or folder, or
+  with "Send to" for several. `oxipar explorer install` adds the actions for the current user,
+  without administrator rights, `oxipar explorer remove` removes them.
+
 ## [0.2.4] - 2026-12-27
 
 ### Added
