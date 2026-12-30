@@ -38,6 +38,32 @@ rounds oxipar took 2.73 s and par2cmdline 3.19 s, in a wide range (2.4-4.3 s).
 
 The tables below were measured with the version current when each part was written.
 
+## A real backup
+
+The figures above come from benchmarks. These come from the log of
+[ios-cloud-backup](https://github.com/luismiguelopes/ios-cloud-backup), a script that packs an
+iPhone backup into 5 GB parts and runs `create -r15 -n10`, then `verify`. About 2000 slices of
+39-49 MB and 300 recovery slices, on the MacBook Pro above (16 GB), default options.
+
+| Date       | Tool         |     Data | create  |    Speed | verify |
+|------------|--------------|---------:|--------:|---------:|-------:|
+| 2026-09-27 | par2cmdline  |   66 GiB | 78m 56s | 14 MiB/s | 1m 29s |
+| 2026-10-19 | par2cmdline  |   67 GiB | 48m 27s | 24 MiB/s | 1m 31s |
+| 2026-11-04 | par2cmdline  |   69 GiB | 52m 01s | 23 MiB/s | 1m 29s |
+| 2026-11-13 | par2cmdline  |   69 GiB | 48m 57s | 24 MiB/s | 1m 23s |
+| 2026-12-15 | par2cmdline  |   71 GiB | 67m 58s | 18 MiB/s | 1m 01s |
+| 2026-12-21 | oxipar 0.1.0 | 72.7 GiB | 60m 20s | 21 MiB/s | 1m 03s |
+| 2026-12-26 | oxipar 0.2.3 | 87.0 GiB | 10m 52s | 137 MiB/s | 1m 12s |
+| 2026-12-30 | oxipar 0.2.4 | 90.6 GiB | 12m 39s | 122 MiB/s | 1m 34s |
+
+Per GiB, creation is 5-6 times faster than the median of the five par2cmdline runs;
+verification is about the same. 0.1.0 gained nothing here because of the memory problem
+described in "Memory (0.1.1)" below.
+
+This is a log of daily use, not a benchmark: one run per row, on different days and data, with
+other programs running. The sizes of the par2cmdline sets are rounded, and the log does not say
+which version of par2cmdline ran. The two last rows are too few to compare 0.2.3 with 0.2.4.
+
 ## Where the time goes
 
 Creating a set has two costs:
